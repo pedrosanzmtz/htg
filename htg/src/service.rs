@@ -654,16 +654,36 @@ impl SrtmService {
     /// `coords` need and that are not decoded yet. Takes at most 4,096 points
     /// and at most half the chunk budget's worth of chunks; returns how many
     /// points it covered (at least one unless `coords` is empty). Points
-    /// outside packs, or out of range, are skipped.
+    /// outside packs, or out of range, are skipped. A window whose sampled
+    /// points need nothing decoded is not scanned further.
     pub(crate) fn prefetch_window(&self, coords: &[(f64, f64)]) -> usize {
         const WINDOW: usize = 4096;
         /// Fewer missing chunks than this are left to the reads themselves.
         const MIN_PARALLEL: usize = 8;
+        /// Points sampled per window to decide whether to scan it.
+        const SAMPLE_STEP: usize = 16;
         if self.packs.is_empty() {
             return coords.len();
         }
-        let window_bytes = self.chunk_cache.budget_bytes() / 2;
+        let window = coords.len().min(WINDOW);
         let mut missing = Vec::new();
+        // Most batches over warm data need nothing decoded. Check every
+        // SAMPLE_STEP-th point first, so such a window costs 1/16 of an extra
+        // lookup per point instead of a full one; scan all its points only if
+        // the sample finds a missing chunk.
+        for &(lat, lon) in coords[..window].iter().step_by(SAMPLE_STEP) {
+            if let Ok(Some((t, lat_frac, lon_frac))) = self.pack_tile(lat, lon) {
+                t.missing_chunks_at(lat_frac, lon_frac, &mut missing);
+                if !missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            return window;
+        }
+        missing.clear();
+        let window_bytes = self.chunk_cache.budget_bytes() / 2;
         let mut bytes = 0usize;
         let mut end = 0;
         while end < coords.len() && end < WINDOW {

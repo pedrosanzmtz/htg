@@ -467,6 +467,12 @@ elevation = service.get_elevation_interpolated(35.3606, 138.7274)
 coords = [(35.3606, 138.7274), (27.9881, 86.9250)]
 elevations = service.get_elevations_batch(coords, default=0)
 
+# NumPy arrays in and out — fastest for large batches (pip install numpy)
+import numpy as np
+lats = np.array([35.3606, 27.9881]); lons = np.array([138.7274, 86.9250])
+elevations = service.get_elevations_batch_np(lats, lons)  # int16 array
+smooth = service.get_elevations_batch_interpolated_np(lats, lons, default=np.nan)
+
 # Floor-based rounding (srtm.py compatible, for migration)
 elevation = service.get_elevation(35.3606, 138.7274, rounding="floor")
 

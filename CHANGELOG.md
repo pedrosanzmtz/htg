@@ -6,6 +6,27 @@ Releases before 0.5.0 are listed on the
 
 ## [Unreleased]
 
+### Added
+- **Python: NumPy batch API** (#101). `get_elevations_batch_np(lats, lons)`
+  and `get_elevations_batch_interpolated_np(lats, lons)` take arrays (or
+  anything `numpy.asarray` accepts) and return int16 / float64 arrays,
+  without building Python tuples. Points in one area: 48 ns per point
+  instead of 92 ns with `get_elevations_batch` (Alps pack, warm). NumPy is
+  an optional dependency (`pip install srtm-rs[numpy]`).
+- Python tests (`htg-python/tests`), run in CI on Python 3.12 and 3.14.
+
+### Changed
+- Python single-point calls (`get_elevation`, `get_elevation_interpolated`)
+  no longer release the GIL: a warm lookup is far shorter than releasing
+  and re-acquiring it. 10–33% faster per call; the first query of a tile
+  holds the GIL while the tile is opened.
+
+### Fixed
+- Batch queries on packs no longer pay for a full extra lookup per point
+  when everything is already decoded (a #98 regression: warm batches were up
+  to 2× slower than a loop of single queries). The parallel-decode check now
+  samples each window first.
+
 ## [0.6.0] - 2026-12-04
 
 ### Changed

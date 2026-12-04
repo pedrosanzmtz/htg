@@ -31,7 +31,8 @@ Repository = "https://github.com/pedrosanzmtz/htg"
 Documentation = "https://github.com/pedrosanzmtz/htg#readme"
 
 [project.optional-dependencies]
-dev = ["pytest", "maturin"]
+numpy = ["numpy>=1.21"]
+dev = ["pytest", "maturin", "numpy>=1.21"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
