@@ -36,6 +36,10 @@ pub enum SrtmError {
     #[error("Tile not available: {filename} (not found locally, auto-download disabled)")]
     TileNotAvailable { filename: String },
 
+    /// A `.htgpack` file is malformed, unsupported or corrupt.
+    #[error("Invalid pack: {0}")]
+    InvalidPack(String),
+
     /// Invalid coordinate format (e.g., too few elements).
     #[error("Invalid coordinate: {message}")]
     InvalidCoordinate { message: String },

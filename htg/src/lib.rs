@@ -97,12 +97,15 @@ pub mod download;
 #[cfg(feature = "geojson")]
 pub mod geojson;
 
+mod counter;
 pub mod error;
 pub mod filename;
+pub mod pack;
 pub mod service;
 pub mod tile;
 
 // Re-export main types at crate root for convenience
 pub use error::{Result, SrtmError};
+pub use pack::Pack;
 pub use service::{BoundingBox, CacheStats, PreloadStats, SrtmService, SrtmServiceBuilder};
 pub use tile::{SrtmResolution, SrtmTile, VOID_VALUE};

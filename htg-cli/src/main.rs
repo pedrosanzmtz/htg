@@ -76,7 +76,7 @@ enum Commands {
 
     /// Display information about an SRTM tile
     Info {
-        /// Path to .hgt file, or tile name (e.g., N35E138)
+        /// Path to a .hgt or .htgpack file, or tile name (e.g., N35E138)
         tile: String,
 
         /// Specify tile by latitude instead of filename
@@ -90,6 +90,57 @@ enum Commands {
 
     /// List available SRTM tiles
     List,
+
+    /// Build a compressed pack (.htgpack) from .hgt / .hgt.zip tiles
+    Pack {
+        /// Input files or directories of .hgt / .hgt.zip tiles
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Output pack file
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Only tiles overlapping this box: south,west,north,east in degrees
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<commands::pack::BBox>,
+
+        /// Chunk edge in samples (16, 32, 64, 128 or 256)
+        #[arg(long, default_value = "64")]
+        chunk: usize,
+
+        /// Tiles to encode in parallel
+        #[arg(short, long, default_value_t = default_jobs())]
+        jobs: usize,
+    },
+
+    /// Write the tiles of a pack back out as .hgt files, bit for bit
+    Unpack {
+        /// Pack file
+        pack: PathBuf,
+
+        /// Output directory
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Only tiles overlapping this box: south,west,north,east in degrees
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<commands::pack::BBox>,
+    },
+
+    /// Check a pack's checksums and that every tile decodes
+    Verify {
+        /// Pack file
+        pack: PathBuf,
+
+        /// Also compare every tile with the .hgt / .hgt.zip files in this directory
+        #[arg(long)]
+        against: Option<PathBuf>,
+    },
+}
+
+fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
 }
 
 fn main() -> Result<()> {
@@ -126,7 +177,20 @@ fn main() -> Result<()> {
             lon_col,
             interpolate,
         ),
+        Commands::Info { tile, lat, lon } if tile.ends_with(".htgpack") && lat.is_none() => {
+            let _ = lon;
+            commands::pack::info(std::path::Path::new(&tile))
+        }
         Commands::Info { tile, lat, lon } => commands::info::run(cli.data_dir, tile, lat, lon),
         Commands::List => commands::list::run(cli.data_dir),
+        Commands::Pack {
+            inputs,
+            output,
+            bbox,
+            chunk,
+            jobs,
+        } => commands::pack::pack(inputs, output, bbox, chunk, jobs),
+        Commands::Unpack { pack, output, bbox } => commands::pack::unpack(pack, output, bbox),
+        Commands::Verify { pack, against } => commands::pack::verify(pack, against),
     }
 }
