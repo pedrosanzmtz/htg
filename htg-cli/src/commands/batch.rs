@@ -203,11 +203,11 @@ fn add_elevations_to_geometry(
     geometry: geojson::Geometry,
     interpolate: bool,
 ) -> Result<geojson::Geometry> {
-    use geojson::Value;
+    use geojson::{GeometryValue as Value, Position};
 
     fn add_elevation_to_position(
         service: &htg::SrtmService,
-        pos: &mut Vec<f64>,
+        pos: &mut Position,
         interpolate: bool,
     ) {
         if pos.len() >= 2 {
@@ -223,7 +223,7 @@ fn add_elevations_to_geometry(
                 service.get_elevation(lat, lon).ok().flatten().unwrap_or(0) as f64
             };
             if pos.len() == 2 {
-                pos.push(elevation);
+                *pos = Position::from([lon, lat, elevation]);
             } else {
                 pos[2] = elevation;
             }
@@ -232,7 +232,7 @@ fn add_elevations_to_geometry(
 
     fn process_positions(
         service: &htg::SrtmService,
-        positions: &mut Vec<Vec<f64>>,
+        positions: &mut Vec<Position>,
         interpolate: bool,
     ) {
         for pos in positions {
@@ -242,7 +242,7 @@ fn add_elevations_to_geometry(
 
     fn process_line_string(
         service: &htg::SrtmService,
-        coords: &mut Vec<Vec<f64>>,
+        coords: &mut Vec<Position>,
         interpolate: bool,
     ) {
         process_positions(service, coords, interpolate);
@@ -250,7 +250,7 @@ fn add_elevations_to_geometry(
 
     fn process_polygon(
         service: &htg::SrtmService,
-        rings: &mut Vec<Vec<Vec<f64>>>,
+        rings: &mut Vec<Vec<Position>>,
         interpolate: bool,
     ) {
         for ring in rings {
@@ -259,40 +259,60 @@ fn add_elevations_to_geometry(
     }
 
     let value = match geometry.value {
-        Value::Point(mut coords) => {
+        Value::Point {
+            coordinates: mut coords,
+        } => {
             add_elevation_to_position(service, &mut coords, interpolate);
-            Value::Point(coords)
+            Value::Point {
+                coordinates: coords,
+            }
         }
-        Value::MultiPoint(mut coords) => {
+        Value::MultiPoint {
+            coordinates: mut coords,
+        } => {
             process_positions(service, &mut coords, interpolate);
-            Value::MultiPoint(coords)
+            Value::MultiPoint {
+                coordinates: coords,
+            }
         }
-        Value::LineString(mut coords) => {
+        Value::LineString {
+            coordinates: mut coords,
+        } => {
             process_line_string(service, &mut coords, interpolate);
-            Value::LineString(coords)
+            Value::LineString {
+                coordinates: coords,
+            }
         }
-        Value::MultiLineString(mut lines) => {
+        Value::MultiLineString {
+            coordinates: mut lines,
+        } => {
             for line in &mut lines {
                 process_line_string(service, line, interpolate);
             }
-            Value::MultiLineString(lines)
+            Value::MultiLineString { coordinates: lines }
         }
-        Value::Polygon(mut rings) => {
+        Value::Polygon {
+            coordinates: mut rings,
+        } => {
             process_polygon(service, &mut rings, interpolate);
-            Value::Polygon(rings)
+            Value::Polygon { coordinates: rings }
         }
-        Value::MultiPolygon(mut polys) => {
+        Value::MultiPolygon {
+            coordinates: mut polys,
+        } => {
             for poly in &mut polys {
                 process_polygon(service, poly, interpolate);
             }
-            Value::MultiPolygon(polys)
+            Value::MultiPolygon { coordinates: polys }
         }
-        Value::GeometryCollection(geometries) => {
+        Value::GeometryCollection { geometries } => {
             let mut new_geometries = Vec::new();
             for geom in geometries {
                 new_geometries.push(add_elevations_to_geometry(service, geom, interpolate)?);
             }
-            Value::GeometryCollection(new_geometries)
+            Value::GeometryCollection {
+                geometries: new_geometries,
+            }
         }
     };
 

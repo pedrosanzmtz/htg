@@ -14,4 +14,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 htg = { path = "../htg", features = ["geojson"] }
-pyo3 = { version = "0.22", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }

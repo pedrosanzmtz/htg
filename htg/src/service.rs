@@ -753,7 +753,8 @@ impl SrtmService {
                 SrtmError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             })?;
 
-            let entry_name = entry.name().to_string();
+            // Entries whose names cannot be decoded are skipped.
+            let entry_name = entry.name().map(|n| n.to_string()).unwrap_or_default();
             if entry_name.ends_with(".hgt") || entry_name == filename {
                 let out_path = self.data_dir.join(filename);
                 let mut out_file = std::fs::File::create(&out_path)?;
