@@ -180,7 +180,7 @@ The OpenAPI JSON spec is available at `/api-docs/openapi.json`.
 | `HTG_DOWNLOAD_GZIP` | `false` | Whether downloaded files are gzipped |
 | `HTG_PRELOAD` | - | Preload tiles at startup: `true`/`all`/`1` for all, or bounding boxes |
 | `HTG_PACK` | - | Extra `.htgpack` files or directories (packs in `HTG_DATA_DIR` are always used) |
-| `HTG_CHUNK_CACHE_MB` | `64` | Budget for decoded pack chunks, per pack |
+| `HTG_CHUNK_CACHE_MB` | automatic | Memory for decoded pack chunks, shared by all packs (default: all of the packs' chunks, capped at 1/4 of available memory, at least 256 MB) |
 | `RUST_LOG` | `info` | Log level (debug, info, warn, error) |
 
 ### Auto-Download Configuration
@@ -325,9 +325,14 @@ Put the pack in `HTG_DATA_DIR`. The service, CLI and Python bindings pick it
 up automatically and serve its tiles before any `.hgt` files. The data
 directory can be read-only.
 
-Decoded chunks (32×32 by default) are cached up to `HTG_CHUNK_CACHE_MB` per pack (default
-64 MB, about 4.5 SRTM1 tiles' worth). If queries are spread across a whole
-region, size the budget to that region (about 14 MB per SRTM1 tile). The
+Decoded chunks (32×32 by default) are kept in memory up to one budget
+shared by all packs. By default it holds every chunk of the loaded packs
+(about 14 MB per SRTM1 tile), capped at a quarter of the memory available
+to the process or its container, and never below 256 MB. Set
+`HTG_CHUNK_CACHE_MB` (Python: `SrtmService(dir, chunk_cache_mb=...)`) to
+change it. `/stats` and `cache_stats()` report pack chunk hits, misses and
+evictions; many misses and evictions mean the budget is smaller than the
+area being queried. The
 format is specified in [docs/htgpack-format.md](docs/htgpack-format.md), and
 [docs/compression-study.md](docs/compression-study.md) explains how it gets
 this small and what else was measured. Changes per release are in

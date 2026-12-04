@@ -86,6 +86,16 @@ pub struct StatsResponse {
     pub cache_misses: u64,
     /// Cache hit rate (0.0 to 1.0).
     pub hit_rate: f64,
+    /// Pack queries served by an already decoded chunk.
+    pub pack_chunk_hits: u64,
+    /// Pack chunks decoded because a query needed them.
+    pub pack_chunk_misses: u64,
+    /// Pack chunks dropped to stay within the chunk budget.
+    pub pack_chunk_evictions: u64,
+    /// Megabytes held by decoded pack chunks.
+    pub pack_cached_mb: f64,
+    /// Decoded-chunk budget in megabytes (0 with no packs loaded).
+    pub pack_budget_mb: f64,
 }
 
 /// Get elevation for given coordinates.
@@ -301,7 +311,17 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> Json<StatsResponse
         cache_hits: stats.hit_count,
         cache_misses: stats.miss_count,
         hit_rate: stats.hit_rate(),
+        pack_chunk_hits: stats.pack_chunk_hits,
+        pack_chunk_misses: stats.pack_chunk_misses,
+        pack_chunk_evictions: stats.pack_chunk_evictions,
+        pack_cached_mb: mb(stats.pack_cached_bytes),
+        pack_budget_mb: mb(stats.pack_budget_bytes),
     })
+}
+
+/// Bytes to megabytes (2^20), rounded to one decimal.
+fn mb(bytes: u64) -> f64 {
+    (bytes as f64 / f64::from(1 << 20) * 10.0).round() / 10.0
 }
 
 #[cfg(test)]

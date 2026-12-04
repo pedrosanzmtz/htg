@@ -36,7 +36,7 @@ use crate::counter::ShardedCounter;
 use crate::error::{Result, SrtmError};
 use crate::fastmath::floor_i32;
 use crate::filename::{coords_to_filename, filename_to_lat_lon};
-use crate::pack::{Pack, DEFAULT_CHUNK_CACHE_BYTES, PACK_EXTENSION};
+use crate::pack::{ChunkCache, Pack, PACK_EXTENSION};
 use crate::tile::{SrtmTile, VOID_VALUE};
 
 #[cfg(feature = "download")]
@@ -51,6 +51,16 @@ pub struct CacheStats {
     pub hit_count: u64,
     /// Number of cache misses (tiles loaded from disk).
     pub miss_count: u64,
+    /// Pack queries served by an already decoded chunk.
+    pub pack_chunk_hits: u64,
+    /// Pack chunks decoded because a query needed them.
+    pub pack_chunk_misses: u64,
+    /// Pack chunks dropped to stay within the chunk budget.
+    pub pack_chunk_evictions: u64,
+    /// Bytes held by decoded pack chunks.
+    pub pack_cached_bytes: u64,
+    /// The decoded-chunk budget, in bytes (0 with no packs loaded).
+    pub pack_budget_bytes: u64,
 }
 
 impl CacheStats {
@@ -226,14 +236,67 @@ fn build_tile_cache(
         .build()
 }
 
-/// Open the packs at `paths` plus every `*.htgpack` in `data_dir`.
+/// Smallest automatic chunk budget, unless the packs need less.
+const MIN_AUTO_CHUNK_BUDGET: u64 = 256 << 20;
+
+/// Chunk budget when none is configured: enough for every chunk of the
+/// loaded packs, capped at a quarter of the memory available to the process
+/// (but not below 256 MB). 1 GB if available memory cannot be read.
+fn auto_chunk_budget(decoded_bytes: u64) -> usize {
+    let cap = available_memory()
+        .map_or(1 << 30, |m| m / 4)
+        .max(MIN_AUTO_CHUNK_BUDGET);
+    usize::try_from(decoded_bytes.min(cap)).unwrap_or(usize::MAX)
+}
+
+/// Memory available to this process: `MemAvailable`, lowered to the cgroup
+/// limit when one is set. `None` where this cannot be read (non-Linux).
+fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        let num = |s: Option<String>| s.and_then(|s| s.trim().parse::<u64>().ok());
+        let mem_available = read("/proc/meminfo").and_then(|m| {
+            m.lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+                .map(|kb| kb * 1024)
+        });
+        // cgroup v2, then v1. "max" or a huge v1 value means no limit.
+        let cgroup_left = num(read("/sys/fs/cgroup/memory.max"))
+            .map(|limit| {
+                limit.saturating_sub(num(read("/sys/fs/cgroup/memory.current")).unwrap_or(0))
+            })
+            .or_else(|| {
+                num(read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+                    .filter(|&l| l < 1 << 60)
+                    .map(|limit| {
+                        limit.saturating_sub(
+                            num(read("/sys/fs/cgroup/memory/memory.usage_in_bytes")).unwrap_or(0),
+                        )
+                    })
+            });
+        match (mem_available, cgroup_left) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Open the packs at `paths` plus every `*.htgpack` in `data_dir`, all
+/// sharing one chunk cache. `budget` of `None` sizes it automatically.
 ///
 /// Packs that fail to open are skipped and reported in the second value.
 fn open_packs(
     data_dir: &Path,
     paths: &[PathBuf],
-    chunk_cache_bytes: usize,
-) -> (Vec<Pack>, Vec<String>) {
+    budget: Option<usize>,
+) -> (Vec<Pack>, Vec<String>, Arc<ChunkCache>) {
+    let cache = ChunkCache::new(budget.unwrap_or(0));
     let mut candidates: Vec<PathBuf> = paths.to_vec();
     if let Ok(entries) = std::fs::read_dir(data_dir) {
         let mut found: Vec<PathBuf> = entries
@@ -252,12 +315,17 @@ fn open_packs(
         if !seen.insert(canonical) {
             continue;
         }
-        match Pack::open_with_cache(&path, chunk_cache_bytes) {
+        match Pack::open_with_shared_cache(&path, cache.clone()) {
             Ok(pack) => packs.push(pack),
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
-    (packs, errors)
+    if budget.is_none() {
+        cache.set_budget_bytes(auto_chunk_budget(
+            packs.iter().map(Pack::decoded_bytes).sum(),
+        ));
+    }
+    (packs, errors, cache)
 }
 
 /// High-level SRTM elevation service with automatic tile caching.
@@ -314,6 +382,8 @@ pub struct SrtmService {
     packs: Vec<Pack>,
     /// Packs that were found but could not be opened.
     pack_errors: Vec<String>,
+    /// Decoded-chunk budget shared by all packs.
+    chunk_cache: Arc<ChunkCache>,
     /// Dense tile table over all packs (`None` when no pack is loaded).
     pack_table: Option<PackTable>,
     /// Optional downloader for auto-downloading missing tiles.
@@ -339,7 +409,7 @@ impl SrtmService {
     /// ```
     pub fn new<P: AsRef<Path>>(data_dir: P, cache_size: u64) -> Self {
         let fast_tiles = Arc::new(FastTiles::new());
-        let (packs, pack_errors) = open_packs(data_dir.as_ref(), &[], DEFAULT_CHUNK_CACHE_BYTES);
+        let (packs, pack_errors, chunk_cache) = open_packs(data_dir.as_ref(), &[], None);
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
             tile_cache: build_tile_cache(cache_size, &fast_tiles),
@@ -349,6 +419,7 @@ impl SrtmService {
             pack_table: pack_table_for(&packs),
             packs,
             pack_errors,
+            chunk_cache,
             #[cfg(feature = "download")]
             downloader: None,
         }
@@ -847,11 +918,26 @@ impl SrtmService {
     ///
     /// Returns information about cache usage including hit rate.
     pub fn cache_stats(&self) -> CacheStats {
+        let pack: Vec<_> = self.packs.iter().map(Pack::stats).collect();
         CacheStats {
             entry_count: self.tile_cache.entry_count(),
             hit_count: self.hit_count.sum(),
             miss_count: self.miss_count.load(Ordering::Relaxed),
+            pack_chunk_hits: pack.iter().map(|p| p.chunk_hits).sum(),
+            pack_chunk_misses: pack.iter().map(|p| p.chunk_misses).sum(),
+            pack_chunk_evictions: pack.iter().map(|p| p.evictions).sum(),
+            pack_cached_bytes: self.chunk_cache.cached_bytes() as u64,
+            pack_budget_bytes: if self.packs.is_empty() {
+                0
+            } else {
+                self.chunk_cache.budget_bytes() as u64
+            },
         }
+    }
+
+    /// The decoded-chunk cache shared by all packs.
+    pub fn chunk_cache(&self) -> &Arc<ChunkCache> {
+        &self.chunk_cache
     }
 
     /// Get the data directory path.
@@ -1035,7 +1121,7 @@ pub struct SrtmServiceBuilder {
     data_dir: PathBuf,
     cache_size: u64,
     packs: Vec<PathBuf>,
-    chunk_cache_bytes: usize,
+    chunk_cache_bytes: Option<usize>,
     #[cfg(feature = "download")]
     download_config: Option<DownloadConfig>,
 }
@@ -1047,7 +1133,7 @@ impl SrtmServiceBuilder {
             data_dir: data_dir.as_ref().to_path_buf(),
             cache_size: 100, // Default cache size
             packs: Vec::new(),
-            chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
+            chunk_cache_bytes: None,
             #[cfg(feature = "download")]
             download_config: None,
         }
@@ -1178,7 +1264,7 @@ impl SrtmServiceBuilder {
         let chunk_cache_bytes = std::env::var("HTG_CHUNK_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map_or(DEFAULT_CHUNK_CACHE_BYTES, |mb| mb * 1024 * 1024);
+            .map(|mb| mb * 1024 * 1024);
 
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
@@ -1213,9 +1299,13 @@ impl SrtmServiceBuilder {
         self
     }
 
-    /// Budget for decoded pack chunks, in bytes, per pack (default 64 MB).
+    /// Budget for decoded pack chunks, in bytes, shared by all packs.
+    ///
+    /// By default the budget covers every chunk of the loaded packs, capped
+    /// at a quarter of the memory available to the process (at least
+    /// 256 MB). A decoded SRTM1 tile takes about 14 MB.
     pub fn chunk_cache_bytes(mut self, bytes: usize) -> Self {
-        self.chunk_cache_bytes = bytes;
+        self.chunk_cache_bytes = Some(bytes);
         self
     }
 
@@ -1255,7 +1345,8 @@ impl SrtmServiceBuilder {
         };
 
         let fast_tiles = Arc::new(FastTiles::new());
-        let (packs, pack_errors) = open_packs(&self.data_dir, &self.packs, self.chunk_cache_bytes);
+        let (packs, pack_errors, chunk_cache) =
+            open_packs(&self.data_dir, &self.packs, self.chunk_cache_bytes);
         Ok(SrtmService {
             data_dir: self.data_dir,
             tile_cache: build_tile_cache(self.cache_size, &fast_tiles),
@@ -1265,6 +1356,7 @@ impl SrtmServiceBuilder {
             pack_table: pack_table_for(&packs),
             packs,
             pack_errors,
+            chunk_cache,
             downloader,
         })
     }
@@ -1273,7 +1365,8 @@ impl SrtmServiceBuilder {
     #[cfg(not(feature = "download"))]
     pub fn build(self) -> SrtmService {
         let fast_tiles = Arc::new(FastTiles::new());
-        let (packs, pack_errors) = open_packs(&self.data_dir, &self.packs, self.chunk_cache_bytes);
+        let (packs, pack_errors, chunk_cache) =
+            open_packs(&self.data_dir, &self.packs, self.chunk_cache_bytes);
         SrtmService {
             data_dir: self.data_dir,
             tile_cache: build_tile_cache(self.cache_size, &fast_tiles),
@@ -1283,6 +1376,7 @@ impl SrtmServiceBuilder {
             pack_table: pack_table_for(&packs),
             packs,
             pack_errors,
+            chunk_cache,
         }
     }
 }
@@ -1482,6 +1576,7 @@ mod tests {
             entry_count: 5,
             hit_count: 80,
             miss_count: 20,
+            ..Default::default()
         };
 
         assert_eq!(stats.hit_rate(), 0.8);

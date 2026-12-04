@@ -39,7 +39,7 @@ mod rice;
 mod write;
 
 pub(crate) use read::TileInfo;
-pub use read::{Pack, PackStats, PackTileInfo, DEFAULT_CHUNK_CACHE_BYTES};
+pub use read::{ChunkCache, Pack, PackStats, PackTileInfo, DEFAULT_CHUNK_CACHE_BYTES};
 pub use write::{encode_tile, EncodedTile, PackWriter, DEFAULT_CHUNK_LOG2};
 
 /// File extension of packs.

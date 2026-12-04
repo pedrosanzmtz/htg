@@ -17,6 +17,21 @@ class CacheStats:
     miss_count: int
     """Number of cache misses."""
 
+    pack_chunk_hits: int
+    """Pack queries served by an already decoded chunk."""
+
+    pack_chunk_misses: int
+    """Pack chunks decoded because a query needed them."""
+
+    pack_chunk_evictions: int
+    """Pack chunks dropped to stay within the chunk budget."""
+
+    pack_cached_bytes: int
+    """Bytes held by decoded pack chunks."""
+
+    pack_budget_bytes: int
+    """Decoded-chunk budget in bytes (0 with no packs loaded)."""
+
     @property
     def hit_rate(self) -> float:
         """Cache hit rate (0.0 to 1.0)."""
@@ -51,12 +66,17 @@ class SrtmService:
         >>> print(f"Elevation: {elevation}m")
     """
 
-    def __init__(self, data_dir: str, cache_size: int = 100) -> None:
+    def __init__(
+        self, data_dir: str, cache_size: int = 100, chunk_cache_mb: Optional[int] = None
+    ) -> None:
         """Create a new SRTM service.
 
         Args:
-            data_dir: Path to directory containing .hgt files.
+            data_dir: Path to directory containing .hgt files and .htgpack packs.
             cache_size: Maximum number of tiles to keep in cache.
+            chunk_cache_mb: Memory for decoded pack chunks in MB, shared by all
+                packs. Default: every chunk of the loaded packs, capped at a
+                quarter of available memory (at least 256 MB).
         """
         ...
 
