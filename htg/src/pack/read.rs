@@ -34,7 +34,7 @@ pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 // ---------------------------------------------------------------------------
 
 mod samples {
-    use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
     use std::ptr::NonNull;
     use std::sync::atomic::{fence, AtomicUsize, Ordering};
 
@@ -63,11 +63,12 @@ mod samples {
             Layout::from_size_align(DATA_OFFSET + len * 2, 64).expect("chunk layout")
         }
 
-        /// Allocate an uninitialised buffer; the caller must write every sample.
+        /// Allocate a zeroed buffer of `len` samples.
         pub(super) fn new(len: usize) -> Self {
             let layout = Self::layout(len);
-            // SAFETY: layout has non-zero size.
-            let p = unsafe { alloc(layout) } as *mut Header;
+            // SAFETY: layout has non-zero size. Zeroed, so every sample is
+            // initialised even where a decoder skips the padding columns.
+            let p = unsafe { alloc_zeroed(layout) } as *mut Header;
             let Some(p) = NonNull::new(p) else {
                 handle_alloc_error(layout)
             };
@@ -722,7 +723,15 @@ impl PackInner {
     ) -> Result<(usize, usize)> {
         let (_, _, cw, ch) = self.chunk_rect(t, ci);
         let payload = self.chunk_payload(t, ci);
-        if !chunk::decode(t.th.coeffs, cw, ch, payload, &mut dst[..cw * ch], scratch) {
+        if !chunk::decode_strided(
+            t.th.coeffs,
+            cw,
+            ch,
+            cw,
+            payload,
+            &mut dst[..cw * ch],
+            scratch,
+        ) {
             return Err(invalid(&self.path, format!("corrupt chunk {ci}")));
         }
         Ok((cw, ch))
@@ -736,21 +745,7 @@ impl PackInner {
         let payload = self.chunk_payload(t, ci);
         let ok = SCRATCH.with(|s| {
             let s = &mut *s.borrow_mut();
-            if cw == c {
-                chunk::decode(t.th.coeffs, cw, ch, payload, &mut dst[..c * ch], &mut s.0)
-            } else {
-                s.1.clear();
-                s.1.resize(cw * ch, 0);
-                let (res, tmp) = (&mut s.0, &mut s.1);
-                if !chunk::decode(t.th.coeffs, cw, ch, payload, tmp, res) {
-                    return false;
-                }
-                for y in 0..ch {
-                    dst[y * c..y * c + cw].copy_from_slice(&tmp[y * cw..(y + 1) * cw]);
-                    dst[y * c + cw..(y + 1) * c].fill(0);
-                }
-                true
-            }
+            chunk::decode_strided(t.th.coeffs, cw, ch, c, payload, dst, &mut s.0)
         });
         if ok {
             Ok(())
@@ -880,9 +875,9 @@ impl PackInner {
 }
 
 thread_local! {
-    /// Per-thread decode scratch: (residuals, dense temporary).
-    static SCRATCH: std::cell::RefCell<(Vec<i16>, Vec<i16>)> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// Per-thread decode scratch for residuals.
+    static SCRATCH: std::cell::RefCell<(Vec<i16>,)> =
+        const { std::cell::RefCell::new((Vec::new(),)) };
 }
 
 // ---------------------------------------------------------------------------

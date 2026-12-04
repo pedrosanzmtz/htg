@@ -57,3 +57,42 @@ pub(crate) fn decode(
         }
     }
 }
+
+/// [`decode`] with the fast kernels, writing rows `stride` samples apart:
+/// sample (y, x) goes to `dst[y * stride + x]`. Columns from `w` to `stride`
+/// are left as they are. Same results as [`decode`] on every input.
+pub(crate) fn decode_strided(
+    coeffs: [i16; 5],
+    w: usize,
+    h: usize,
+    stride: usize,
+    payload: &[u8],
+    dst: &mut [i16],
+    scratch: &mut Vec<i16>,
+) -> bool {
+    if w == 0 || h == 0 {
+        return true;
+    }
+    debug_assert!(stride >= w && dst.len() >= (h - 1) * stride + w);
+    match payload.len() {
+        0 | 2 => {
+            let v = match payload {
+                [a, b] => i16::from_le_bytes([*a, *b]),
+                _ => 0,
+            };
+            for y in 0..h {
+                dst[y * stride..y * stride + w].fill(v);
+            }
+            true
+        }
+        _ => {
+            scratch.clear();
+            scratch.resize(w * h, 0);
+            if !rice::decode_fast(payload, scratch) {
+                return false;
+            }
+            predict::inverse_fast(coeffs, w, h, stride, scratch, dst);
+            true
+        }
+    }
+}
