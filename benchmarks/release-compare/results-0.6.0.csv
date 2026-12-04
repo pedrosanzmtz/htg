@@ -1,0 +1,106 @@
+version,metric,value,checksum
+0.5.0 pack 64x64,warm_nearest_ns,335,832101142
+0.5.0 pack 64x64,warm_interp_ns,447,832101766
+0.5.0 pack 64x64,warm_local_interp_ns,157,1614630121
+0.6.0 pack 32x32,warm_nearest_ns,181,832101142
+0.6.0 pack 32x32,warm_interp_ns,261,832101766
+0.6.0 pack 32x32,warm_local_interp_ns,50,1614630121
+0.6.0 .hgt,warm_nearest_ns,217,832101142
+0.6.0 .hgt,warm_interp_ns,241,832101766
+0.6.0 .hgt,warm_local_interp_ns,52,1614630121
+0.5.0 pack 64x64,first2000_us,37.27,1627848
+0.5.0 pack 64x64,next20000_us,28.28,18312315
+0.6.0 pack 32x32,first2000_us,12.74,1627848
+0.6.0 pack 32x32,next20000_us,7.74,18312315
+0.6.0 .hgt,first2000_us,4.22,1627848
+0.6.0 .hgt,next20000_us,1.93,18312315
+0.5.0 pack 64x64,cold_batch_us,7.92,165493159
+0.6.0 pack 32x32,cold_batch_us,2.25,165493159
+0.6.0 .hgt,cold_batch_us,0.37,165493159
+0.5.0 pack 64x64,preload_ms,1463,25
+0.6.0 pack 32x32,preload_ms,540,25
+0.6.0 .hgt,preload_ms,0,25
+0.5.0 pack 64x64,warm_nearest_ns,341,832101142
+0.5.0 pack 64x64,warm_interp_ns,423,832101766
+0.5.0 pack 64x64,warm_local_interp_ns,159,1614630121
+0.6.0 pack 32x32,warm_nearest_ns,179,832101142
+0.6.0 pack 32x32,warm_interp_ns,236,832101766
+0.6.0 pack 32x32,warm_local_interp_ns,48,1614630121
+0.6.0 .hgt,warm_nearest_ns,216,832101142
+0.6.0 .hgt,warm_interp_ns,235,832101766
+0.6.0 .hgt,warm_local_interp_ns,49,1614630121
+0.5.0 pack 64x64,first2000_us,38.54,1627848
+0.5.0 pack 64x64,next20000_us,26.55,18312315
+0.6.0 pack 32x32,first2000_us,11.22,1627848
+0.6.0 pack 32x32,next20000_us,7.37,18312315
+0.6.0 .hgt,first2000_us,4.81,1627848
+0.6.0 .hgt,next20000_us,1.85,18312315
+0.5.0 pack 64x64,cold_batch_us,7.79,165493159
+0.6.0 pack 32x32,cold_batch_us,2.21,165493159
+0.6.0 .hgt,cold_batch_us,0.37,165493159
+0.5.0 pack 64x64,preload_ms,1477,25
+0.6.0 pack 32x32,preload_ms,517,25
+0.6.0 .hgt,preload_ms,0,25
+0.5.0 pack 64x64,warm_nearest_ns,355,832101142
+0.5.0 pack 64x64,warm_interp_ns,471,832101766
+0.5.0 pack 64x64,warm_local_interp_ns,156,1614630121
+0.6.0 pack 32x32,warm_nearest_ns,181,832101142
+0.6.0 pack 32x32,warm_interp_ns,235,832101766
+0.6.0 pack 32x32,warm_local_interp_ns,49,1614630121
+0.6.0 .hgt,warm_nearest_ns,204,832101142
+0.6.0 .hgt,warm_interp_ns,242,832101766
+0.6.0 .hgt,warm_local_interp_ns,53,1614630121
+0.5.0 pack 64x64,first2000_us,38.95,1627848
+0.5.0 pack 64x64,next20000_us,27.39,18312315
+0.6.0 pack 32x32,first2000_us,10.68,1627848
+0.6.0 pack 32x32,next20000_us,8.02,18312315
+0.6.0 .hgt,first2000_us,4.12,1627848
+0.6.0 .hgt,next20000_us,1.63,18312315
+0.5.0 pack 64x64,cold_batch_us,7.88,165493159
+0.6.0 pack 32x32,cold_batch_us,2.18,165493159
+0.6.0 .hgt,cold_batch_us,0.38,165493159
+0.5.0 pack 64x64,preload_ms,1477,25
+0.6.0 pack 32x32,preload_ms,526,25
+0.6.0 .hgt,preload_ms,0,25
+0.5.0 pack 64x64,warm_nearest_ns,358,832101142
+0.5.0 pack 64x64,warm_interp_ns,473,832101766
+0.5.0 pack 64x64,warm_local_interp_ns,162,1614630121
+0.6.0 pack 32x32,warm_nearest_ns,183,832101142
+0.6.0 pack 32x32,warm_interp_ns,242,832101766
+0.6.0 pack 32x32,warm_local_interp_ns,50,1614630121
+0.6.0 .hgt,warm_nearest_ns,211,832101142
+0.6.0 .hgt,warm_interp_ns,252,832101766
+0.6.0 .hgt,warm_local_interp_ns,51,1614630121
+0.5.0 pack 64x64,first2000_us,37.35,1627848
+0.5.0 pack 64x64,next20000_us,27.98,18312315
+0.6.0 pack 32x32,first2000_us,11.14,1627848
+0.6.0 pack 32x32,next20000_us,8.33,18312315
+0.6.0 .hgt,first2000_us,4.59,1627848
+0.6.0 .hgt,next20000_us,1.92,18312315
+0.5.0 pack 64x64,cold_batch_us,8.00,165493159
+0.6.0 pack 32x32,cold_batch_us,2.47,165493159
+0.6.0 .hgt,cold_batch_us,0.38,165493159
+0.5.0 pack 64x64,preload_ms,1503,25
+0.6.0 pack 32x32,preload_ms,593,25
+0.6.0 .hgt,preload_ms,0,25
+0.5.0 pack 64x64,warm_nearest_ns,376,832101142
+0.5.0 pack 64x64,warm_interp_ns,510,832101766
+0.5.0 pack 64x64,warm_local_interp_ns,157,1614630121
+0.6.0 pack 32x32,warm_nearest_ns,228,832101142
+0.6.0 pack 32x32,warm_interp_ns,271,832101766
+0.6.0 pack 32x32,warm_local_interp_ns,48,1614630121
+0.6.0 .hgt,warm_nearest_ns,254,832101142
+0.6.0 .hgt,warm_interp_ns,303,832101766
+0.6.0 .hgt,warm_local_interp_ns,88,1614630121
+0.5.0 pack 64x64,first2000_us,39.64,1627848
+0.5.0 pack 64x64,next20000_us,28.11,18312315
+0.6.0 pack 32x32,first2000_us,11.85,1627848
+0.6.0 pack 32x32,next20000_us,7.93,18312315
+0.6.0 .hgt,first2000_us,4.32,1627848
+0.6.0 .hgt,next20000_us,2.27,18312315
+0.5.0 pack 64x64,cold_batch_us,7.92,165493159
+0.6.0 pack 32x32,cold_batch_us,2.58,165493159
+0.6.0 .hgt,cold_batch_us,0.40,165493159
+0.5.0 pack 64x64,preload_ms,1503,25
+0.6.0 pack 32x32,preload_ms,547,25
+0.6.0 .hgt,preload_ms,0,25
