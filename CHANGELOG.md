@@ -6,6 +6,8 @@ Releases before 0.5.0 are listed on the
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
 ### Changed
 - **One chunk budget for all packs, sized automatically** (#97).
   `HTG_CHUNK_CACHE_MB` and `SrtmServiceBuilder::chunk_cache_bytes` now set
@@ -105,4 +107,6 @@ Releases before 0.5.0 are listed on the
   a smaller rANS codec (about 7%) and a shared budget across packs are
   planned in #83.
 
+[Unreleased]: https://github.com/pedrosanzmtz/htg/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/pedrosanzmtz/htg/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/pedrosanzmtz/htg/compare/v0.4.0...v0.5.0

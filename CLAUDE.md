@@ -10,7 +10,7 @@ Building a high-performance, memory-efficient microservice to return elevation d
 ## Current Status
 
 **Phase:** All core phases complete (1-5)
-**Latest Features:** Compressed .htgpack region packs + lock-free warm path (v0.5.0), Safe Option-based elevation API (v0.3.0), batch query API, .hgt.zip support, bilinear interpolation, GeoJSON batch queries, auto-download, ArduPilot source support, preload API with bounding box filtering, performance optimizations (madvise, unsafe get_elevation_at, single-tile batch fast path, fat LTO, Python GIL release), Criterion benchmarks
+**Latest Features:** Faster .htgpack reads: shared auto-sized chunk budget, 32×32 chunks, faster and parallel decoding (v0.6.0), Compressed .htgpack region packs + lock-free warm path (v0.5.0), Safe Option-based elevation API (v0.3.0), batch query API, .hgt.zip support, bilinear interpolation, GeoJSON batch queries, auto-download, ArduPilot source support, preload API with bounding box filtering, performance optimizations (madvise, unsafe get_elevation_at, single-tile batch fast path, fat LTO, Python GIL release), Criterion benchmarks
 
 ### Open Issues
 - #6: Publish htg library to crates.io
