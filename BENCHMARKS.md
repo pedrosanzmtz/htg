@@ -53,6 +53,7 @@ Reproduce with:
 
 ```bash
 benchmarks/release-compare/run.sh 0.5.0 0.6.0 <dir with 0.5.0 pack> <dir with 0.6.0 pack> <dir with .hgt> 5
+python3 -I benchmarks/release-compare/python_budget.py <srtm_rs dir> <data dir> defaults
 ```
 
 What each change contributed, each measured against the commit before it:
@@ -91,15 +92,29 @@ Same reader (with #95), Alps, page cache warm, median of 3 runs.
 
 ### Detail: shared, auto-sized chunk budget (#97)
 
-Python (`srtm-rs`), random queries over the Alps pack after warm-up. 0.5.0
-gave each pack a fixed default budget that was too small for the region;
-0.6.0 sizes one budget automatically (316 MB here).
+Random queries over the whole region with the default settings, where the
+chunk budget decides how much stays decoded. 0.5.0 gave each pack a small
+fixed budget; 0.6.0 sizes one shared budget from available memory (316 MB on
+this machine, a quarter of available memory, less than the whole region
+decoded, so some queries still decode a chunk). 200,000 warm-up queries,
+then 1,000,000 timed; median of 5 interleaved runs. Rust: `main.rs` modes
+`defaults` and `budget64`. Python: [`python_budget.py`](benchmarks/release-compare/python_budget.py),
+with `srtm_rs` built from the release tags for Python 3.10. Raw runs:
+[`results-0.6.0-budget.csv`](benchmarks/release-compare/results-0.6.0-budget.csv).
 
-| | Per query |
-|---|---|
-| Before, default budget | 26 µs |
-| 0.6.0, automatic budget | **404 ns** |
-| 0.6.0, `chunk_cache_mb=64` | 7.4 µs |
+| Per random query | 0.5.0 pack | 0.6.0 pack | 0.6.0 `.hgt` |
+|---|---|---|---|
+| Rust, default settings | 26.1 µs | **624 ns** | 212 ns |
+| Rust, 64 MB budget | 26.2 µs | **6.7 µs** | 220 ns |
+| Python, default settings | 26.5 µs | **1.0 µs** | 506 ns |
+| Python, `chunk_cache_mb=64` | – | 7.0 µs | – |
+
+With the default settings 0.6.0 is 26× faster in Python (42× in Rust). The
+64 MB rows show the cost of a budget much smaller than the region: most
+queries decode a chunk, which is still 4× cheaper than in 0.5.0 thanks to
+32×32 chunks and the faster decoder. An earlier version of this table gave
+404 ns for Python with the default budget; that figure was measured without
+a recorded setup and does not reproduce, so it is replaced here.
 
 ### Detail: faster chunk decoder (#99)
 
