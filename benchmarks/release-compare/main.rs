@@ -1,6 +1,8 @@
 //! Release comparison benchmark: see run.sh. Each mode runs in a fresh
 //! process: warm (preload, then 1M random queries and a path walk), first
-//! (first-touch latency), batch (one cold 200k-point batch), preload.
+//! (first-touch latency), batch (one cold 200k-point batch), preload,
+//! defaults (random queries with default settings, so the default chunk
+//! budget) and budget64 (random queries with a 64 MB chunk budget).
 //! Region: the Alps, N43-47 E006-010 (25 SRTM1 tiles).
 use std::time::Instant;
 fn rng(seed: u64) -> impl FnMut() -> f64 {
@@ -18,8 +20,25 @@ fn svc(dir: &str) -> htg::SrtmService {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (dir, mode) = (&a[1], a[2].as_str());
-    let s = svc(dir);
+    let s = match mode {
+        "defaults" => htg::SrtmService::new(dir, 100),
+        "budget64" => {
+            let b = htg::SrtmService::builder(dir).cache_size(100).chunk_cache_bytes(64 << 20);
+            b.build()
+        }
+        _ => svc(dir),
+    };
     match mode {
+        "defaults" | "budget64" => {
+            // Random queries over the region; the first 200,000 warm up
+            // whatever the budget can hold.
+            let p = pts(1_200_000, 11);
+            let mut acc = 0i64;
+            for &(la, lo) in &p[..200_000] { acc += s.get_elevation(la, lo).ok().flatten().unwrap_or(0) as i64; }
+            let t = Instant::now();
+            for &(la, lo) in &p[200_000..] { acc += s.get_elevation(la, lo).ok().flatten().unwrap_or(0) as i64; }
+            println!("{mode}_random_ns,{:.0},{acc}", t.elapsed().as_nanos() as f64 / 1e6);
+        }
         "warm" => {
             s.preload(None);
             let p = pts(1_000_000, 7);

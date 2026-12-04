@@ -32,7 +32,7 @@ done
 cat "$old_data"/* "$new_data"/* ${hgt:+"$hgt"/*} > /dev/null
 echo "version,metric,value,checksum"
 for _ in $(seq "$runs"); do
-  for m in warm first batch preload; do
+  for m in warm first batch preload defaults budget64; do
     "$work/$old/target/release/relb" "$old_data" "$m" | sed "s/^/$old pack,/"
     "$work/$new/target/release/relb" "$new_data" "$m" | sed "s/^/$new pack,/"
     if [ -n "$hgt" ]; then

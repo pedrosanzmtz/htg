@@ -14,8 +14,9 @@ Releases before 0.5.0 are listed on the
   one budget shared by every pack instead of one per pack. The default
   holds every chunk of the loaded packs, capped at a quarter of available
   memory (the cgroup limit in a container) and at least 256 MB, instead of
-  64 MB per pack. On the Alps pack from Python, random queries went from
-  26 µs (thrashing in 64 MB) to 0.4 µs.
+  64 MB per pack. On the Alps pack from Python with default settings,
+  random queries went from 26.5 µs (thrashing in 64 MB) to 1.0 µs
+  (see BENCHMARKS.md; an earlier figure of 0.4 µs did not reproduce).
 - Python: `SrtmService(..., chunk_cache_mb=None)` sets the budget.
 - Pack chunk hits, misses, evictions, cached bytes and the budget are in
   `CacheStats` (Rust and Python) and `/stats`, which showed nothing for
