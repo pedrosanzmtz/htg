@@ -16,6 +16,7 @@ Existing elevation services (e.g., Python/Flask) consume excessive memory (7GB+)
 - **Fast**: <10ms response time for cached tiles
 - **Memory Efficient**: <100MB with 100 cached tiles (vs 7GB in Python)
 - **Offline**: No internet required, works with local `.hgt` or `.hgt.zip` files
+- **Compressed Packs**: Lossless `.htgpack` region files, ~12x smaller than raw `.hgt` and ~3x smaller than `.hgt.zip`
 - **Auto-Download**: Optional automatic tile download from configurable sources
 - **Automatic Detection**: Determines correct tile from coordinates
 - **LRU Caching**: Configurable cache size to bound memory usage
@@ -178,6 +179,8 @@ The OpenAPI JSON spec is available at `/api-docs/openapi.json`.
 | `HTG_DOWNLOAD_URL` | - | URL template for auto-download (optional) |
 | `HTG_DOWNLOAD_GZIP` | `false` | Whether downloaded files are gzipped |
 | `HTG_PRELOAD` | - | Preload tiles at startup: `true`/`all`/`1` for all, or bounding boxes |
+| `HTG_PACK` | - | Extra `.htgpack` files or directories (packs in `HTG_DATA_DIR` are always used) |
+| `HTG_CHUNK_CACHE_MB` | `64` | Budget for decoded pack chunks, per pack |
 | `RUST_LOG` | `info` | Log level (debug, info, warn, error) |
 
 ### Auto-Download Configuration
@@ -298,6 +301,34 @@ use htg::SrtmServiceBuilder;
 let service = SrtmServiceBuilder::from_env()?.build()?;
 let elevation = service.get_elevation(35.6762, 139.6503)?; // Option<i16>
 ```
+
+## Compressed Packs
+
+Shipping elevation data on-premise? Pack the tiles for a region into one
+`.htgpack` file. It is lossless (queries return exactly what the `.hgt` files
+would) and much smaller:
+
+| 25 Alps SRTM1 tiles | Size |
+|---|---|
+| Raw `.hgt` | 648 MB |
+| `.hgt.zip` | 215 MB |
+| `.htgpack` | 70 MB |
+
+```bash
+htg pack ./srtm1/ -o alps.htgpack --bbox 43,6,48,11   # reads .hgt and .hgt.zip
+htg verify alps.htgpack --against ./srtm1/            # bit-for-bit check
+htg info alps.htgpack
+htg unpack alps.htgpack -o ./restored/                # get the .hgt files back
+```
+
+Put the pack in `HTG_DATA_DIR`. The service, CLI and Python bindings pick it
+up automatically and serve its tiles before any `.hgt` files. The data
+directory can be read-only.
+
+Decoded 64×64 chunks are cached up to `HTG_CHUNK_CACHE_MB` per pack (default
+64 MB, about 4.5 SRTM1 tiles' worth). If queries are spread across a whole
+region, size the budget to that region (about 14 MB per SRTM1 tile). The
+format is specified in [docs/htgpack-format.md](docs/htgpack-format.md).
 
 ## CLI Tool
 

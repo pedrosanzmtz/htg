@@ -12,6 +12,8 @@
 //! | `HTG_DOWNLOAD_SOURCE` | Named source: "ardupilot", "ardupilot-srtm1", "ardupilot-srtm3" | None |
 //! | `HTG_DOWNLOAD_URL` | URL template for auto-download | None |
 //! | `HTG_DOWNLOAD_GZIP` | Whether downloads are gzipped | false |
+//! | `HTG_PACK` | Extra `.htgpack` files or directories (path-list separated) | None |
+//! | `HTG_CHUNK_CACHE_MB` | Decoded-chunk budget per pack, in MB | 64 |
 //! | `RUST_LOG` | Log level (e.g., "info", "debug") | "info" |
 //!
 //! ## Endpoints
@@ -105,6 +107,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         port = port,
         "Starting HTG service"
     );
+
+    for pack in srtm_service.packs() {
+        tracing::info!(
+            pack = %pack.path().display(),
+            tiles = pack.tiles().len(),
+            size_mb = pack.file_len() / 1_000_000,
+            chunk_cache_mb = pack.stats().budget_bytes / (1024 * 1024),
+            "Loaded pack"
+        );
+    }
+    for error in srtm_service.pack_errors() {
+        tracing::error!(%error, "Could not open pack");
+    }
 
     // Handle HTG_PRELOAD environment variable
     if let Ok(preload_val) = std::env::var("HTG_PRELOAD") {

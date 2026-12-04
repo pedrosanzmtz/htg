@@ -32,8 +32,10 @@ use arc_swap::ArcSwapOption;
 use moka::notification::RemovalCause;
 use moka::sync::Cache;
 
+use crate::counter::ShardedCounter;
 use crate::error::{Result, SrtmError};
 use crate::filename::{coords_to_filename, filename_to_lat_lon};
+use crate::pack::{Pack, DEFAULT_CHUNK_CACHE_BYTES, PACK_EXTENSION};
 use crate::tile::{SrtmTile, VOID_VALUE};
 
 #[cfg(feature = "download")]
@@ -179,52 +181,6 @@ impl FastTiles {
     }
 }
 
-/// Number of shards in [`ShardedCounter`].
-const COUNTER_SHARDS: usize = 16;
-
-/// A counter split over cache lines, so threads don't contend on one atomic.
-struct ShardedCounter {
-    shards: [PaddedCounter; COUNTER_SHARDS],
-}
-
-#[repr(align(128))]
-#[derive(Default)]
-struct PaddedCounter(AtomicU64);
-
-impl ShardedCounter {
-    fn new() -> Self {
-        Self {
-            shards: Default::default(),
-        }
-    }
-
-    /// Add one and return this shard's previous value.
-    #[inline]
-    fn increment(&self) -> u64 {
-        self.shards[counter_shard()]
-            .0
-            .fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn sum(&self) -> u64 {
-        self.shards
-            .iter()
-            .map(|s| s.0.load(Ordering::Relaxed))
-            .sum()
-    }
-}
-
-/// This thread's counter shard, assigned round-robin on first use.
-#[inline]
-fn counter_shard() -> usize {
-    use std::sync::atomic::AtomicUsize;
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % COUNTER_SHARDS;
-    }
-    SHARD.with(|s| *s)
-}
-
 /// Build the tile cache, wired to clear fast-path slots when tiles leave it.
 fn build_tile_cache(
     capacity: u64,
@@ -240,6 +196,40 @@ fn build_tile_cache(
             }
         })
         .build()
+}
+
+/// Open the packs at `paths` plus every `*.htgpack` in `data_dir`.
+///
+/// Packs that fail to open are skipped and reported in the second value.
+fn open_packs(
+    data_dir: &Path,
+    paths: &[PathBuf],
+    chunk_cache_bytes: usize,
+) -> (Vec<Pack>, Vec<String>) {
+    let mut candidates: Vec<PathBuf> = paths.to_vec();
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == PACK_EXTENSION))
+            .collect();
+        found.sort();
+        candidates.extend(found);
+    }
+    let mut seen = HashSet::new();
+    let mut packs = Vec::new();
+    let mut errors = Vec::new();
+    for path in candidates {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        match Pack::open_with_cache(&path, chunk_cache_bytes) {
+            Ok(pack) => packs.push(pack),
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    (packs, errors)
 }
 
 /// High-level SRTM elevation service with automatic tile caching.
@@ -292,6 +282,10 @@ pub struct SrtmService {
     hit_count: ShardedCounter,
     /// Number of cache misses.
     miss_count: AtomicU64,
+    /// Compressed packs, searched before `.hgt` files.
+    packs: Vec<Pack>,
+    /// Packs that were found but could not be opened.
+    pack_errors: Vec<String>,
     /// Optional downloader for auto-downloading missing tiles.
     #[cfg(feature = "download")]
     downloader: Option<Downloader>,
@@ -315,12 +309,15 @@ impl SrtmService {
     /// ```
     pub fn new<P: AsRef<Path>>(data_dir: P, cache_size: u64) -> Self {
         let fast_tiles = Arc::new(FastTiles::new());
+        let (packs, pack_errors) = open_packs(data_dir.as_ref(), &[], DEFAULT_CHUNK_CACHE_BYTES);
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
             tile_cache: build_tile_cache(cache_size, &fast_tiles),
             fast_tiles,
             hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
+            packs,
+            pack_errors,
             #[cfg(feature = "download")]
             downloader: None,
         }
@@ -368,6 +365,9 @@ impl SrtmService {
     /// }
     /// ```
     pub fn get_elevation(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
+        if let Some(pack) = self.pack_for(lat, lon)? {
+            return pack.get_elevation(lat, lon);
+        }
         self.with_tile_for_coords(lat, lon, |tile| {
             let v = tile.get_elevation(lat, lon)?;
             Ok(if v == VOID_VALUE { None } else { Some(v) })
@@ -391,6 +391,9 @@ impl SrtmService {
     /// - `Ok(None)` - void data, missing tile, or tile not available
     /// - `Err(...)` - coordinates out of bounds, corrupted file, or I/O error
     pub fn get_elevation_floor(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
+        if let Some(pack) = self.pack_for(lat, lon)? {
+            return pack.get_elevation_floor(lat, lon);
+        }
         self.with_tile_for_coords(lat, lon, |tile| {
             let v = tile.get_elevation_floor(lat, lon)?;
             Ok(if v == VOID_VALUE { None } else { Some(v) })
@@ -422,6 +425,9 @@ impl SrtmService {
     /// }
     /// ```
     pub fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> {
+        if let Some(pack) = self.pack_for(lat, lon)? {
+            return pack.get_elevation_interpolated(lat, lon);
+        }
         self.with_tile_for_coords(lat, lon, |tile| tile.get_elevation_interpolated(lat, lon))
     }
 
@@ -445,6 +451,9 @@ impl SrtmService {
     /// let elevations = service.get_elevations_batch(&coords, 0);
     /// ```
     pub fn get_elevations_batch(&self, coords: &[(f64, f64)], default: i16) -> Vec<i16> {
+        if !self.packs.is_empty() {
+            return self.batch_pointwise(coords, default, Self::get_elevation);
+        }
         self.batch_with_tile_grouping(coords, default, |tile, lat, lon| {
             match tile.get_elevation(lat, lon) {
                 Ok(v) if v != VOID_VALUE => Some(v),
@@ -467,6 +476,9 @@ impl SrtmService {
     /// * `coords` - Slice of (latitude, longitude) pairs
     /// * `default` - Default value for void/missing/error results
     pub fn get_elevations_batch_floor(&self, coords: &[(f64, f64)], default: i16) -> Vec<i16> {
+        if !self.packs.is_empty() {
+            return self.batch_pointwise(coords, default, Self::get_elevation_floor);
+        }
         self.batch_with_tile_grouping(coords, default, |tile, lat, lon| {
             match tile.get_elevation_floor(lat, lon) {
                 Ok(v) if v != VOID_VALUE => Some(v),
@@ -500,9 +512,48 @@ impl SrtmService {
         coords: &[(f64, f64)],
         default: f64,
     ) -> Vec<f64> {
+        if !self.packs.is_empty() {
+            return self.batch_pointwise(coords, default, Self::get_elevation_interpolated);
+        }
         self.batch_with_tile_grouping(coords, default, |tile, lat, lon| {
             tile.get_elevation_interpolated(lat, lon).ok().flatten()
         })
+    }
+
+    /// Batch helper used when packs are loaded: one lookup per point.
+    fn batch_pointwise<T: Copy>(
+        &self,
+        coords: &[(f64, f64)],
+        default: T,
+        f: impl Fn(&Self, f64, f64) -> Result<Option<T>>,
+    ) -> Vec<T> {
+        coords
+            .iter()
+            .map(|&(lat, lon)| f(self, lat, lon).ok().flatten().unwrap_or(default))
+            .collect()
+    }
+
+    /// The pack holding the tile for these coordinates, if any.
+    #[inline]
+    fn pack_for(&self, lat: f64, lon: f64) -> Result<Option<&Pack>> {
+        if self.packs.is_empty() {
+            return Ok(None);
+        }
+        if !(-60.0..=60.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return Err(SrtmError::OutOfBounds { lat, lon });
+        }
+        let (tlat, tlon) = (lat.floor() as i32, lon.floor() as i32);
+        Ok(self.packs.iter().find(|p| p.contains_tile(tlat, tlon)))
+    }
+
+    /// Compressed packs in use, in lookup order.
+    pub fn packs(&self) -> &[Pack] {
+        &self.packs
+    }
+
+    /// Packs that were found or configured but could not be opened.
+    pub fn pack_errors(&self) -> &[String] {
+        &self.pack_errors
     }
 
     /// Generic tile-grouped batch helper.
@@ -765,6 +816,9 @@ impl SrtmService {
     pub fn clear_cache(&self) {
         self.tile_cache.invalidate_all();
         self.fast_tiles.clear_all();
+        for pack in &self.packs {
+            pack.clear_cache();
+        }
     }
 
     /// Scan the data directory for `.hgt` and `.hgt.zip` files.
@@ -773,11 +827,20 @@ impl SrtmService {
     /// Both `.hgt` and `.hgt.zip` files are discovered; duplicates are merged
     /// (if both `N35E138.hgt` and `N35E138.hgt.zip` exist, only `N35E138.hgt` appears once).
     pub fn scan_tile_files(&self) -> Vec<String> {
-        let mut filenames = HashSet::new();
+        let mut filenames: HashSet<String> = self
+            .packs
+            .iter()
+            .flat_map(|p| p.tiles())
+            .map(|(lat, lon)| coords_to_filename(lat, lon))
+            .collect();
 
         let entries = match std::fs::read_dir(&self.data_dir) {
             Ok(entries) => entries,
-            Err(_) => return Vec::new(),
+            Err(_) => {
+                let mut result: Vec<String> = filenames.into_iter().collect();
+                result.sort();
+                return result;
+            }
         };
 
         for entry in entries.flatten() {
@@ -853,6 +916,15 @@ impl SrtmService {
 
             stats.tiles_matched += 1;
 
+            // Tiles in a pack: decode their chunks into the pack's cache.
+            if let Some(pack) = self.packs.iter().find(|p| p.contains_tile(key.0, key.1)) {
+                match pack.preload_tile(key.0, key.1) {
+                    Ok(()) => stats.tiles_loaded += 1,
+                    Err(_) => stats.tiles_failed += 1,
+                }
+                continue;
+            }
+
             // Check if already in cache
             if self.tile_cache.get(&key).is_some() {
                 stats.tiles_already_cached += 1;
@@ -898,6 +970,8 @@ impl SrtmService {
 pub struct SrtmServiceBuilder {
     data_dir: PathBuf,
     cache_size: u64,
+    packs: Vec<PathBuf>,
+    chunk_cache_bytes: usize,
     #[cfg(feature = "download")]
     download_config: Option<DownloadConfig>,
 }
@@ -908,6 +982,8 @@ impl SrtmServiceBuilder {
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
             cache_size: 100, // Default cache size
+            packs: Vec::new(),
+            chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
             #[cfg(feature = "download")]
             download_config: None,
         }
@@ -1017,9 +1093,34 @@ impl SrtmServiceBuilder {
             })
         };
 
+        // HTG_PACK: pack files or directories, separated like PATH entries.
+        let mut packs = Vec::new();
+        if let Some(list) = std::env::var_os("HTG_PACK") {
+            for p in std::env::split_paths(&list) {
+                if p.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(&p) {
+                        packs.extend(
+                            entries
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|f| f.extension().is_some_and(|e| e == PACK_EXTENSION)),
+                        );
+                    }
+                } else if !p.as_os_str().is_empty() {
+                    packs.push(p);
+                }
+            }
+        }
+        let chunk_cache_bytes = std::env::var("HTG_CHUNK_CACHE_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(DEFAULT_CHUNK_CACHE_BYTES, |mb| mb * 1024 * 1024);
+
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
             cache_size,
+            packs,
+            chunk_cache_bytes,
             #[cfg(feature = "download")]
             download_config,
         })
@@ -1038,6 +1139,19 @@ impl SrtmServiceBuilder {
     /// Default is 100 tiles.
     pub fn cache_size(mut self, size: u64) -> Self {
         self.cache_size = size;
+        self
+    }
+
+    /// Use a compressed pack (repeatable). Packs listed here are searched
+    /// before those found in the data directory, which are always used.
+    pub fn pack<P: AsRef<Path>>(mut self, path: P) -> Self {
+        self.packs.push(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Budget for decoded pack chunks, in bytes, per pack (default 64 MB).
+    pub fn chunk_cache_bytes(mut self, bytes: usize) -> Self {
+        self.chunk_cache_bytes = bytes;
         self
     }
 
@@ -1077,12 +1191,15 @@ impl SrtmServiceBuilder {
         };
 
         let fast_tiles = Arc::new(FastTiles::new());
+        let (packs, pack_errors) = open_packs(&self.data_dir, &self.packs, self.chunk_cache_bytes);
         Ok(SrtmService {
             data_dir: self.data_dir,
             tile_cache: build_tile_cache(self.cache_size, &fast_tiles),
             fast_tiles,
             hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
+            packs,
+            pack_errors,
             downloader,
         })
     }
@@ -1091,12 +1208,15 @@ impl SrtmServiceBuilder {
     #[cfg(not(feature = "download"))]
     pub fn build(self) -> SrtmService {
         let fast_tiles = Arc::new(FastTiles::new());
+        let (packs, pack_errors) = open_packs(&self.data_dir, &self.packs, self.chunk_cache_bytes);
         SrtmService {
             data_dir: self.data_dir,
             tile_cache: build_tile_cache(self.cache_size, &fast_tiles),
             fast_tiles,
             hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
+            packs,
+            pack_errors,
         }
     }
 }

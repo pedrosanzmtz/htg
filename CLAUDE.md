@@ -49,6 +49,7 @@ Building a high-performance, memory-efficient microservice to return elevation d
 12. **Preload API:** `preload()` method to warm the LRU cache at startup with optional bounding box filtering
 13. **Performance Optimizations:** madvise(Random), unsafe get_elevation_at, single-tile batch fast path, fat LTO, Python GIL release
 14. **Criterion Benchmarks:** Micro-benchmarks for single-point and batch queries
+15. **Compressed Packs:** Lossless `.htgpack` region files (`htg::pack`), served before `.hgt`; built with `htg pack`
 
 ### Reference Implementation
 The Go library `asmyasnikov/srtm` was used as algorithm reference:
@@ -137,6 +138,15 @@ htg/                            # Workspace root
 │       ├── service.rs          # SrtmService with caching
 │       ├── filename.rs         # Lat/lon ↔ filename conversion
 │       ├── download.rs         # Auto-download feature (optional)
+│       ├── counter.rs          # Sharded hit counter
+│       ├── pack/               # .htgpack compressed region packs
+│       │   ├── mod.rs          # Public API: Pack, PackWriter, encode_tile
+│       │   ├── format.rs       # Header / directory / tile header layout
+│       │   ├── predict.rs      # LS6 predictor
+│       │   ├── rice.rs         # Rice codec (codec id 1)
+│       │   ├── chunk.rs        # Chunk payload kinds
+│       │   ├── read.rs         # Reader + decoded-chunk CLOCK cache
+│       │   └── write.rs        # Encoder + streaming writer
 │       └── error.rs            # Custom error types (SrtmError)
 ├── htg-service/                # Binary crate (publish to DockerHub)
 │   ├── Cargo.toml
@@ -226,6 +236,8 @@ curl "http://localhost:8080/stats"
 | `HTG_DOWNLOAD_URL` | URL template for auto-download (use `{filename}`, `{continent}` placeholders) | None |
 | `HTG_DOWNLOAD_GZIP` | Whether downloads are gzipped | false |
 | `HTG_PRELOAD` | Preload tiles at startup: "true"/"all"/"1" for all, or bounding boxes (e.g., "24.0,-125.0,50.0,-66.0") | None |
+| `HTG_PACK` | Extra `.htgpack` files/dirs (path-list separated); packs in `HTG_DATA_DIR` are always loaded | None |
+| `HTG_CHUNK_CACHE_MB` | Decoded-chunk budget per pack | 64 |
 | `RUST_LOG` | Log level (e.g., "info", "debug", "htg_service=debug") | "info" |
 
 ## Development Phases
@@ -477,6 +489,12 @@ htg list
 
 # Use with auto-download
 htg --auto-download query --lat 35.3606 --lon 138.7274
+
+# Compressed packs (lossless; spec in docs/htgpack-format.md)
+htg pack ./srtm1/ -o alps.htgpack --bbox 43,6,48,11
+htg verify alps.htgpack --against ./srtm1/
+htg info alps.htgpack
+htg unpack alps.htgpack -o ./restored/
 ```
 
 ## Success Criteria

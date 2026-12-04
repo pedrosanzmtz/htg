@@ -977,6 +977,7 @@ dependencies = [
  "indicatif",
  "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]
