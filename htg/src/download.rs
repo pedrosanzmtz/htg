@@ -231,10 +231,10 @@ impl DownloadConfig {
 
     /// Create a configuration for ArduPilot terrain server (SRTM1 - high resolution).
     ///
-    /// Uses <https://terrain.ardupilot.org/SRTM1/{continent}/{filename}.hgt.zip>
+    /// Uses <https://terrain.ardupilot.org/SRTM1/{filename}.hgt.zip>
     ///
     /// This is a free, public SRTM data source that doesn't require authentication.
-    /// Tiles are organized by continent subdirectories.
+    /// SRTM1 tiles sit in one flat directory (no continent subfolders).
     ///
     /// SRTM1 provides 1 arc-second (~30m) resolution with ~25MB per tile.
     /// For smaller downloads, use [`ardupilot_srtm3`](Self::ardupilot_srtm3).
@@ -245,7 +245,7 @@ impl DownloadConfig {
     /// use htg::download::DownloadConfig;
     ///
     /// let config = DownloadConfig::ardupilot();
-    /// // Downloads from https://terrain.ardupilot.org/SRTM1/Eurasia/N35E138.hgt.zip
+    /// // Downloads from https://terrain.ardupilot.org/SRTM1/N35E138.hgt.zip
     /// ```
     pub fn ardupilot() -> Self {
         Self::ardupilot_srtm1()
@@ -253,7 +253,7 @@ impl DownloadConfig {
 
     /// Create a configuration for ArduPilot terrain server (SRTM1 - high resolution).
     ///
-    /// Uses <https://terrain.ardupilot.org/SRTM1/{continent}/{filename}.hgt.zip>
+    /// Uses <https://terrain.ardupilot.org/SRTM1/{filename}.hgt.zip> (flat directory).
     ///
     /// SRTM1 provides 1 arc-second (~30m) resolution with ~25MB per tile.
     pub fn ardupilot_srtm1() -> Self {
