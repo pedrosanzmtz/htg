@@ -113,10 +113,8 @@ when it lands.
   `HTG_CHUNK_CACHE_MB` bounds it per pack (default 64 MB). If queries roam
   over more area than the budget, most of them decode a chunk (about 26 µs
   instead of under 0.1 µs).
-- Measured on the Alps pack, one thread:
-
-| Workload | `.hgt` | pack |
-|---|---|---|
-| Warm, queries within 0.3° | 67 ns | 81–90 ns |
-| Warm, random over 25 tiles, 512 MB budget | 221 ns | 317 ns |
-| First queries (cold) | 264 µs | 37 µs |
+- A pack is slower than `.hgt` files on the same version: on the Alps,
+  93 against 76 ns for nearby warm queries and 305 against 208 ns for
+  random ones, and 37 µs against 4 µs for the first query into an area
+  once the files are in the OS page cache. Full table in
+  [BENCHMARKS.md](../BENCHMARKS.md).

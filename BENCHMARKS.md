@@ -49,16 +49,25 @@ Size, 25 Alps SRTM1 tiles (N43–N47, E006–E010):
 On 107 sample tiles across terrain types the pack is 12.4x smaller than raw.
 Packing the Alps took 5 s on 2 cores (175 MB peak RSS).
 
-Query latency on the Alps, one thread:
+Query time on the Alps, same program built against each version (median of
+3 interleaved runs, 200,000 points per workload, 512 MB chunk budget):
 
-| Workload | `.hgt` (v0.5.0) | pack |
-|---|---|---|
-| Warm, queries within 0.3° | 67 ns | 81–90 ns |
-| Warm, random over all 25 tiles, 512 MB chunk budget | 221 ns | 317 ns |
-| Warm, random over all 25 tiles, 64 MB budget (too small) | 221 ns | 26 µs |
-| First queries (cold) | 264 µs | 37 µs |
+| Workload | v0.4.0 `.hgt` | v0.5.0 `.hgt` | v0.5.0 pack |
+|---|---|---|---|
+| Warm, queries within 0.3°, 1 thread | 193 ns | **76 ns** | 93 ns |
+| Warm, random over 25 tiles, 1 thread | 329 ns | **208 ns** | 305 ns |
+| Warm, within 0.3°, 4 threads (wall time per query) | 200 ns | **24 ns** | 26 ns |
+| Warm, random over 25 tiles, 4 threads | 174 ns | **66 ns** | 95 ns |
+| First 2,000 random queries (average), files already in the OS page cache | 4–5 µs | 4 µs | 37–39 µs |
+| First 2,000 random queries (average), files not yet read from disk | 302 µs | not measured | 280 µs |
 
-A pack is slightly slower when warm and much faster cold. A decoded SRTM1
+With a 64 MB chunk budget (too small for 25 tiles), random queries over the
+whole region take about 26 µs from a pack, because chunks are decoded again
+and again.
+
+A pack on v0.5.0 is faster than plain `.hgt` files were on v0.4.0, but slower
+than `.hgt` on v0.5.0, both warm (+20 to 45%) and on first touch (a chunk must
+be decoded). The pack wins on disk size, not speed. A decoded SRTM1
 tile takes about 14 MB, so set `HTG_CHUNK_CACHE_MB` to cover the area you
 query. The design and the alternatives measured are in
 [docs/compression-study.md](docs/compression-study.md).
