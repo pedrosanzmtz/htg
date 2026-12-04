@@ -13,8 +13,11 @@ use super::format::{
 use super::predict;
 use crate::error::{Result, SrtmError};
 
-/// Default chunk edge: 2^6 = 64 samples.
-pub const DEFAULT_CHUNK_LOG2: u8 = 6;
+/// Default chunk edge: 2^5 = 32 samples.
+///
+/// 32×32 chunks are 2.9% larger than 64×64 but decode about 3 times faster on
+/// first touch (and on every miss when the chunk budget is too small).
+pub const DEFAULT_CHUNK_LOG2: u8 = 5;
 
 fn invalid(msg: impl Into<String>) -> SrtmError {
     SrtmError::InvalidPack(msg.into())

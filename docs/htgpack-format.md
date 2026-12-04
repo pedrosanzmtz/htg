@@ -2,7 +2,7 @@
 
 A pack is one read-only file holding many SRTM tiles. It is lossless: every
 tile decodes to exactly the `.hgt` it was built from. Readers memory-map it and
-decode only the 64×64 chunks that queries touch.
+decode only the chunks (32×32 by default) that queries touch.
 
 On ArduPilot SRTM1 data a pack is about 12x smaller than raw `.hgt` and 3x
 smaller than `.hgt.zip`. For example, 25 Alps tiles take 648 MB raw, 215 MB
@@ -34,7 +34,7 @@ All integers are little-endian. Offsets are absolute file positions.
 | 20 | i16, i16 | `lat_min`, `lon_min`: south-west tile of the directory, in whole degrees |
 | 24 | u16, u16 | `n_lat`, `n_lon`: directory size in tiles |
 | 28 | u16 | Samples per tile edge: 3601 (SRTM1) or 1201 (SRTM3) |
-| 30 | u8 | `chunk_log2`: 4 to 8 (default 6, i.e. 64×64 chunks) |
+| 30 | u8 | `chunk_log2`: 4 to 8 (`htg pack` default 5, i.e. 32×32 chunks; packs made by htg 0.5.0 use 6) |
 | 31 | u8 | Reserved, 0 |
 | 32 | u64 | Directory offset |
 | 40 | u64 | Metadata offset, or 0 |
@@ -156,9 +156,11 @@ every `*.htgpack` in its data directory. More packs can be added with
 
 Decoded chunks are kept up to a byte budget per pack (`HTG_CHUNK_CACHE_MB`,
 `SrtmServiceBuilder::chunk_cache_bytes`, default 64 MB). A decoded SRTM1 tile
-takes about 14 MB (8 KB per 64×64 chunk, and about 1,700 chunks after
-duplicate columns are removed).
+takes about 14 MB after duplicate columns are removed (2 KB per 32×32
+chunk, about 6,800 chunks).
 
 Size the budget to the area your queries actually cover. If queries fall all
 over a region larger than the budget, most of them decode a chunk (about
-30–40 µs each), which is far slower than warm reads (under 100 ns).
+8 µs each with 32×32 chunks, 26 µs with 64×64), which is far slower than
+warm reads (under 200 ns). Smaller chunks also shrink the working set of
+scattered queries, because each query keeps only one small chunk warm.

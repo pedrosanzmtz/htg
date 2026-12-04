@@ -9,7 +9,8 @@
 //! 1. Columns that repeat their western neighbour over every row are stored
 //!    once (ArduPilot SRTM1 tiles below 60° hold about 1,909 distinct columns
 //!    out of 3,601).
-//! 2. The remaining grid is cut into 64×64 chunks, each decodable on its own.
+//! 2. The remaining grid is cut into chunks (32×32 by default), each
+//!    decodable on its own.
 //! 3. Each chunk is coded with a per-tile least-squares linear predictor
 //!    (LS6) and block-adaptive Rice coding. All-zero chunks take no bytes;
 //!    constant chunks take two.
