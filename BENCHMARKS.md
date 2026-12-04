@@ -15,6 +15,112 @@ htg is a high-performance SRTM elevation service built in Rust, designed to solv
 - **3.5x faster than srtm.py** (most popular, 256 GitHub stars)
 - **241,000x faster than srtm4** (subprocess-based architecture)
 
+**v0.6.0 compressed packs (Alps, vs 0.5.0):** 2× faster warm, 3.5× faster
+first touch and cold batches, 2.7× faster preload, at a ninth of the disk
+size of `.hgt`. See [v0.6.0](#v060-faster-pack-reads).
+
+## v0.6.0: Faster Pack Reads
+
+The published crates, 0.5.0 against 0.6.0, running the same program
+([`benchmarks/release-compare`](benchmarks/release-compare)). Alps, 25 SRTM1
+tiles (N43–47, E006–010); Intel N95 (4 cores), Linux; 1 GB chunk budget;
+page cache warm; median of 5 interleaved runs. Each version reads a pack
+built with its default chunk size (64×64 for 0.5.0, 32×32 for 0.6.0).
+Answers are identical across versions and match `.hgt`. Raw runs:
+[`results-0.6.0.csv`](benchmarks/release-compare/results-0.6.0.csv).
+
+| Workload | 0.5.0 pack | 0.6.0 pack | Speedup | 0.6.0 `.hgt` |
+|---|---|---|---|---|
+| Random point, warm, nearest | 355 ns | **181 ns** | 2.0× | 216 ns |
+| Random point, warm, interpolated | 471 ns | **242 ns** | 2.0× | 242 ns |
+| Walking a path, interpolated | 157 ns | **49 ns** | 3.2× | 52 ns |
+| First 2,000 random queries, average | 38.5 µs | **11.2 µs** | 3.4× | 4.3 µs |
+| Next 20,000 (mostly new chunks), average | 28.0 µs | **7.9 µs** | 3.5× | 1.9 µs |
+| 200,000-point batch, cold | 7.92 µs/pt | **2.25 µs/pt** | 3.5× | 0.38 µs/pt |
+| `preload(None)`, whole region | 1,477 ms | **540 ms** | 2.7× | 0 ms |
+
+On disk the region is 72 MB as a pack and 648 MB as `.hgt`.
+
+- **Warm**, a pack now matches or beats `.hgt`: decoded chunks are about half
+  the bytes of a tile (duplicate columns removed), so more stays in CPU
+  caches.
+- **First touch** still costs more than `.hgt`, which only has to map
+  pages that are already in the page cache. A pack has to decode the chunk,
+  now about 8 µs instead of 28 µs. Preloading (`HTG_PRELOAD`) removes the
+  cost; `.hgt` preload is 0 ms because there is nothing to decode.
+
+Reproduce with:
+
+```bash
+benchmarks/release-compare/run.sh 0.5.0 0.6.0 <dir with 0.5.0 pack> <dir with 0.6.0 pack> <dir with .hgt> 5
+```
+
+What each change contributed, each measured against the commit before it:
+
+### Detail: pack warm path (#95)
+
+Same Alps program, v0.5.0 against #95, median of 3 interleaved runs,
+best of 5 passes over 200,000 points, 512 MB chunk budget. Answers are
+bit-identical across versions and between `.hgt` and pack.
+
+| Workload | v0.5.0 `.hgt` | v0.5.0 pack | #95 `.hgt` | #95 pack |
+|---|---|---|---|---|
+| Random over 25 tiles, nearest, 1 thread | 201 ns | 314 ns | 204 ns | **157 ns** |
+| Random over 25 tiles, interpolated, 1 thread | 246 ns | 394 ns | 232 ns | **188 ns** |
+| Random over 25 tiles, nearest, 4 threads | 71 ns | 110 ns | 70 ns | **53 ns** |
+| Within 0.3°, nearest, 1 thread | 70 ns | 91 ns | 73 ns | **41 ns** |
+| Within 0.3°, interpolated, 1 thread | 85 ns | 170 ns | 64 ns | **49 ns** |
+| Within 0.3°, nearest, 4 threads | 27 ns | 27 ns | 25 ns | **15 ns** |
+
+A warm pack is now faster than `.hgt`: its decoded data is about half the
+bytes of a tile (duplicate columns removed), so more of it stays in CPU
+caches, and its lookup chain is as short as the `.hgt` one.
+
+### Detail: 32×32 chunks by default (#96)
+
+Same reader (with #95), Alps, page cache warm, median of 3 runs.
+
+| | `.hgt` | pack, 64×64 | pack, 32×32 (new default) |
+|---|---|---|---|
+| Size | 648 MB | 69.9 MB | 72.0 MB |
+| First 2,000 random queries, average | 4.5 µs | 38.5 µs | **11.9 µs** |
+| Next 20,000 random queries, average | 1.7 µs | 27.7 µs | **9.3 µs** |
+| Random queries, 64 MB budget (too small) | 0.2 µs | 27.0 µs | **7.6 µs** |
+| Warm, random nearest, 1 thread | – | 153 ns | 145 ns |
+| Warm, nearby interpolated, 1 thread | – | 51 ns | 54 ns |
+
+### Detail: shared, auto-sized chunk budget (#97)
+
+Python (`srtm-rs`), random queries over the Alps pack after warm-up. 0.5.0
+gave each pack a fixed default budget that was too small for the region;
+0.6.0 sizes one budget automatically (316 MB here).
+
+| | Per query |
+|---|---|
+| Before, default budget | 26 µs |
+| 0.6.0, automatic budget | **404 ns** |
+| 0.6.0, `chunk_cache_mb=64` | 7.4 µs |
+
+### Detail: faster chunk decoder (#99)
+
+Same reader otherwise, Alps, page cache warm, median of 5 interleaved runs.
+
+| | 32×32 before | 32×32 after | 64×64 before | 64×64 after |
+|---|---|---|---|---|
+| First 2,000 random queries, average | 12.6 µs | **11.5 µs** | 37.1 µs | **34.3 µs** |
+| Next 20,000, average | 8.9 µs | **7.8 µs** | 26.6 µs | **23.7 µs** |
+| Random queries, 64 MB budget (too small) | 6.95 µs | **6.35 µs** | 25.6 µs | **22.4 µs** |
+
+### Detail: parallel decoding (#98)
+
+Alps, 4 cores, 1 GB budget, page cache warm, median of 3 interleaved runs.
+
+| | 32×32 before | 32×32 after | 64×64 before | 64×64 after |
+|---|---|---|---|---|
+| `preload(None)` | 1,327 ms | **491 ms** | 1,318 ms | **423 ms** |
+| 200,000 random points, cold, nearest | 5.07 µs/pt | **2.27 µs/pt** | 6.85 µs/pt | **2.43 µs/pt** |
+| 200,000 random points, cold, interpolated | 5.20 µs/pt | **2.40 µs/pt** | 6.87 µs/pt | **2.49 µs/pt** |
+
 ## v0.5.0: Warm Queries and Compressed Packs
 
 Criterion micro-benchmarks (`cargo bench -p htg`), Intel N95 (4 cores),
@@ -71,38 +177,6 @@ be decoded). The pack wins on disk size, not speed. A decoded SRTM1
 tile takes about 14 MB, so set `HTG_CHUNK_CACHE_MB` to cover the area you
 query. The design and the alternatives measured are in
 [docs/compression-study.md](docs/compression-study.md).
-
-### Unreleased: pack warm path (#95)
-
-Same Alps program, v0.5.0 against this change, median of 3 interleaved runs,
-best of 5 passes over 200,000 points, 512 MB chunk budget. Answers are
-bit-identical across versions and between `.hgt` and pack.
-
-| Workload | v0.5.0 `.hgt` | v0.5.0 pack | now `.hgt` | now pack |
-|---|---|---|---|---|
-| Random over 25 tiles, nearest, 1 thread | 201 ns | 314 ns | 204 ns | **157 ns** |
-| Random over 25 tiles, interpolated, 1 thread | 246 ns | 394 ns | 232 ns | **188 ns** |
-| Random over 25 tiles, nearest, 4 threads | 71 ns | 110 ns | 70 ns | **53 ns** |
-| Within 0.3°, nearest, 1 thread | 70 ns | 91 ns | 73 ns | **41 ns** |
-| Within 0.3°, interpolated, 1 thread | 85 ns | 170 ns | 64 ns | **49 ns** |
-| Within 0.3°, nearest, 4 threads | 27 ns | 27 ns | 25 ns | **15 ns** |
-
-A warm pack is now faster than `.hgt`: its decoded data is about half the
-bytes of a tile (duplicate columns removed), so more of it stays in CPU
-caches, and its lookup chain is as short as the `.hgt` one.
-
-### Unreleased: 32×32 chunks by default (#96)
-
-Same reader (with #95), Alps, page cache warm, median of 3 runs.
-
-| | `.hgt` | pack, 64×64 | pack, 32×32 (new default) |
-|---|---|---|---|
-| Size | 648 MB | 69.9 MB | 72.0 MB |
-| First 2,000 random queries, average | 4.5 µs | 38.5 µs | **11.9 µs** |
-| Next 20,000 random queries, average | 1.7 µs | 27.7 µs | **9.3 µs** |
-| Random queries, 64 MB budget (too small) | 0.2 µs | 27.0 µs | **7.6 µs** |
-| Warm, random nearest, 1 thread | – | 153 ns | 145 ns |
-| Warm, nearby interpolated, 1 thread | – | 51 ns | 54 ns |
 
 ## Benchmark Suite
 
@@ -391,9 +465,10 @@ See `benchmarks/README.md` for detailed instructions.
 | 0.2.0 | - | - | - | - | Added bilinear interpolation |
 | 0.2.1 | 2025-12-22 | - | 0.4 µs | 148,885/s (Python, 1 thread) | Performance optimizations |
 | 0.5.0 | 2026-12-04 | - | 49 ns (Rust, warm) | ~48M/s (Rust, 4 threads) | Lock-free warm path, `.htgpack` packs |
+| 0.6.0 | 2026-12-04 | - | 49 ns (Rust, warm path walk, pack) | - | Packs 2–3.5× faster: lock-free reads, 32×32 chunks, shared budget, faster and parallel decoding |
 
 ---
 
 **Last Updated:** 2026-12-04
 **Benchmark Version:** 1.1
-**HTG Version:** 0.5.0
+**HTG Version:** 0.6.0
