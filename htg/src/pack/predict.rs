@@ -191,6 +191,151 @@ fn solve5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> [f64; 5] {
     x
 }
 
+/// Rebuild sample (`y`, `x`) with every edge rule of [`inverse`].
+///
+/// # Safety
+/// `y < h`, `x < w`; `res` holds `w * h` samples and `out` at least
+/// `(h - 1) * stride + w`, with every sample this one depends on written.
+#[inline(always)]
+unsafe fn sample_any(
+    c: &[i32; 5],
+    w: usize,
+    stride: usize,
+    res: *const i16,
+    out: *mut i16,
+    y: usize,
+    x: usize,
+) {
+    // SAFETY: the caller keeps (y, x) and its neighbours inside both buffers.
+    unsafe {
+        let r = *res.add(y * w + x);
+        let o = out.add(y * stride + x);
+        if y == 0 {
+            *o = if x == 0 {
+                r
+            } else {
+                (*o.sub(1)).wrapping_add(r)
+            };
+            return;
+        }
+        let nrow = out.add((y - 1) * stride);
+        if x == 0 {
+            *o = (*nrow).wrapping_add(r);
+            return;
+        }
+        let n = i32::from(*nrow.add(x));
+        let ne = if x + 1 < w {
+            i32::from(*nrow.add(x + 1))
+        } else {
+            n
+        };
+        let wv = i32::from(*o.sub(1));
+        let ww = if x >= 2 { i32::from(*o.sub(2)) } else { wv };
+        let nn = if y >= 2 {
+            i32::from(*out.add((y - 2) * stride + x))
+        } else {
+            n
+        };
+        let pred = ls(c, wv, n, i32::from(*nrow.add(x - 1)), ne, ww, nn);
+        *o = (pred + i32::from(r)) as i16;
+    }
+}
+
+/// [`inverse`], faster, writing rows `stride` samples apart.
+///
+/// Each sample depends on the one to its left, so a row is a serial chain.
+/// This decodes two rows at once, the second two columns behind the first,
+/// so the CPU overlaps the two chains. Results are identical to [`inverse`].
+pub(crate) fn inverse_fast(
+    coeffs: [i16; 5],
+    w: usize,
+    h: usize,
+    stride: usize,
+    res: &[i16],
+    out: &mut [i16],
+) {
+    const K: usize = 2;
+    const LAG: usize = 2 * (K - 1);
+    if w == 0 || h == 0 {
+        return;
+    }
+    assert!(stride >= w && res.len() >= w * h && out.len() >= (h - 1) * stride + w);
+    let c = widen(coeffs);
+    let (res, out) = (res.as_ptr(), out.as_mut_ptr());
+    // SAFETY: every (y, x) below has y < h and x < w, checked by the assert,
+    // and is visited after the samples it depends on (row above up to x + 1,
+    // two rows above at x, same row before x).
+    unsafe {
+        let mut y = 0;
+        // Rows 0 and 1 have no NN neighbour: plain row order.
+        while y < h && y < 2 {
+            for x in 0..w {
+                sample_any(&c, w, stride, res, out, y, x);
+            }
+            y += 1;
+        }
+        while y + K <= h && w > LAG + 3 {
+            // Ramp-up: the second row starts LAG columns late.
+            for x in 0..=LAG {
+                for j in 0..K {
+                    if x >= 2 * j {
+                        sample_any(&c, w, stride, res, out, y + j, x - 2 * j);
+                    }
+                }
+            }
+            let mut wv = [0i32; K];
+            let mut ww = [0i32; K];
+            for j in 0..K {
+                let col = LAG - 2 * j;
+                let o = out.add((y + j) * stride + col);
+                wv[j] = i32::from(*o);
+                ww[j] = if col >= 1 {
+                    i32::from(*o.sub(1))
+                } else {
+                    wv[j]
+                };
+            }
+            // Steady state: every row is at column >= 1 and has an NE sample.
+            for x in LAG + 1..w - 1 {
+                for j in 0..K {
+                    let col = x - 2 * j;
+                    let row = y + j;
+                    let nrow = out.add((row - 1) * stride + col);
+                    let n = i32::from(*nrow);
+                    let pred = ls(
+                        &c,
+                        wv[j],
+                        n,
+                        i32::from(*nrow.sub(1)),
+                        i32::from(*nrow.add(1)),
+                        ww[j],
+                        i32::from(*out.add((row - 2) * stride + col)),
+                    );
+                    let v = (pred + i32::from(*res.add(row * w + col))) as i16;
+                    *out.add(row * stride + col) = v;
+                    ww[j] = wv[j];
+                    wv[j] = i32::from(v);
+                }
+            }
+            // Ramp-down.
+            for x in w - 1..w + LAG {
+                for j in 0..K {
+                    if x >= 2 * j && x - 2 * j < w {
+                        sample_any(&c, w, stride, res, out, y + j, x - 2 * j);
+                    }
+                }
+            }
+            y += K;
+        }
+        while y < h {
+            for x in 0..w {
+                sample_any(&c, w, stride, res, out, y, x);
+            }
+            y += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +373,41 @@ mod tests {
         let flat = vec![5i16; 64 * 64];
         let c = fit(64, 64, &flat);
         assert!(c.iter().all(|v| v.abs() <= 2047));
+    }
+
+    #[test]
+    fn fast_inverse_matches_reference() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let shapes = (1..=9).chain([31, 32, 33, 63, 64]);
+        for w in shapes.clone() {
+            for h in shapes.clone() {
+                for t in 0..4 {
+                    let coeffs: [i16; 5] = std::array::from_fn(|_| match t {
+                        0 => 2047,
+                        1 => -2047,
+                        _ => (next() % 4095) as i16 - 2047,
+                    });
+                    let res: Vec<i16> = (0..w * h).map(|_| next() as i16).collect();
+                    let mut want = vec![0i16; w * h];
+                    inverse(coeffs, w, h, &res, &mut want);
+                    let stride = w + (t % 2) * 3;
+                    let mut got = vec![-1i16; (h - 1) * stride + w];
+                    inverse_fast(coeffs, w, h, stride, &res, &mut got);
+                    for y in 0..h {
+                        assert_eq!(
+                            &got[y * stride..y * stride + w],
+                            &want[y * w..(y + 1) * w],
+                            "w {w} h {h} t {t} row {y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

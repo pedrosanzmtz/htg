@@ -40,6 +40,12 @@ Releases before 0.5.0 are listed on the
   chunk budget is too small (27 → 7.6 µs). Warm speed is unchanged. Existing
   packs keep working; `--chunk 64` gives the old layout and `--chunk 16` a
   further 3x on first queries for about 8% more size.
+- **Faster chunk decoding** (#99): a Rice decoder that refills its bit
+  buffer only when needed and an LS6 inverse that rebuilds two rows at once,
+  decoding straight into the chunk buffer. First queries and cache misses
+  are 9–13% faster (Alps, 32×32: 8.9 → 7.8 µs per new chunk). Same results
+  on every input; the previous decoder stays as the reference in tests and
+  in the writer's round-trip check.
 - CRC-32C uses the CPU's CRC instruction (SSE4.2 or ARMv8 CRC) with a
   slicing-by-8 fallback, so opening tiles and `htg verify` are faster.
 
