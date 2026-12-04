@@ -112,11 +112,52 @@ fn bench_batch_multi_tile(c: &mut Criterion) {
     });
 }
 
+/// Warm single-point queries from several threads at once, over 4 tiles.
+/// Reported time is per query (total wall time / total queries).
+fn bench_parallel_nearest(c: &mut Criterion) {
+    const THREADS: usize = 4;
+    let tmp = TempDir::new().unwrap();
+    for name in ["N35E138.hgt", "N35E139.hgt", "N36E138.hgt", "N36E139.hgt"] {
+        create_tile(tmp.path(), name);
+    }
+    let service = htg::SrtmService::new(tmp.path(), 10);
+    let points: Vec<(f64, f64)> = (0..1024)
+        .map(|i| {
+            let f = i as f64 / 1024.0;
+            (35.0 + 1.99 * f, 138.0 + 1.99 * ((f * 7.3) % 1.0))
+        })
+        .collect();
+    for &(lat, lon) in &points {
+        let _ = service.get_elevation(lat, lon);
+    }
+
+    c.bench_function("parallel_4_threads_nearest_cached", |b| {
+        b.iter_custom(|iters| {
+            let per_thread = iters.div_ceil(THREADS as u64);
+            let start = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let service = &service;
+                    let points = &points;
+                    s.spawn(move || {
+                        for i in 0..per_thread {
+                            let (lat, lon) = points[(i as usize + t * 256) % points.len()];
+                            black_box(service.get_elevation(lat, lon).unwrap());
+                        }
+                    });
+                }
+            });
+            start.elapsed() * (iters as u32).max(1) / ((per_thread * THREADS as u64) as u32).max(1)
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_single_nearest,
     bench_single_interpolated,
     bench_batch_same_tile,
     bench_batch_multi_tile,
+    bench_parallel_nearest,
 );
 criterion_main!(benches);

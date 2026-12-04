@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
+use moka::notification::RemovalCause;
 use moka::sync::Cache;
 
 use crate::error::{Result, SrtmError};
@@ -125,6 +127,121 @@ pub struct PreloadStats {
     pub elapsed_ms: u64,
 }
 
+/// Number of 1° tile rows covered by the fast path: latitudes -60 to 60 inclusive.
+const FAST_ROWS: usize = 121;
+/// Number of 1° tile columns: longitudes -180 to 180 inclusive.
+const FAST_COLS: usize = 361;
+/// One in this many fast-path hits on a thread also touches the moka cache
+/// (must be a power of two),
+/// so its eviction policy keeps seeing which tiles are in use.
+const TOUCH_EVERY: u64 = 64;
+
+/// Dense table of the tiles currently held by the moka cache.
+///
+/// A warm query reads its tile with one atomic load and no reference-count
+/// change, so readers on different threads do not contend. The moka cache
+/// stays the single source of truth: its eviction listener clears the
+/// matching slot, and a slot is only filled from a tile the cache holds.
+struct FastTiles {
+    slots: Box<[ArcSwapOption<SrtmTile>]>,
+}
+
+impl FastTiles {
+    fn new() -> Self {
+        Self {
+            slots: (0..FAST_ROWS * FAST_COLS)
+                .map(|_| ArcSwapOption::empty())
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn slot(&self, key: (i32, i32)) -> Option<&ArcSwapOption<SrtmTile>> {
+        let row = usize::try_from(key.0.checked_add(60)?).ok()?;
+        let col = usize::try_from(key.1.checked_add(180)?).ok()?;
+        if row < FAST_ROWS && col < FAST_COLS {
+            Some(&self.slots[row * FAST_COLS + col])
+        } else {
+            None
+        }
+    }
+
+    fn clear(&self, key: (i32, i32)) {
+        if let Some(slot) = self.slot(key) {
+            slot.store(None);
+        }
+    }
+
+    fn clear_all(&self) {
+        for slot in self.slots.iter() {
+            slot.store(None);
+        }
+    }
+}
+
+/// Number of shards in [`ShardedCounter`].
+const COUNTER_SHARDS: usize = 16;
+
+/// A counter split over cache lines, so threads don't contend on one atomic.
+struct ShardedCounter {
+    shards: [PaddedCounter; COUNTER_SHARDS],
+}
+
+#[repr(align(128))]
+#[derive(Default)]
+struct PaddedCounter(AtomicU64);
+
+impl ShardedCounter {
+    fn new() -> Self {
+        Self {
+            shards: Default::default(),
+        }
+    }
+
+    /// Add one and return this shard's previous value.
+    #[inline]
+    fn increment(&self) -> u64 {
+        self.shards[counter_shard()]
+            .0
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn sum(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+/// This thread's counter shard, assigned round-robin on first use.
+#[inline]
+fn counter_shard() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % COUNTER_SHARDS;
+    }
+    SHARD.with(|s| *s)
+}
+
+/// Build the tile cache, wired to clear fast-path slots when tiles leave it.
+fn build_tile_cache(
+    capacity: u64,
+    fast_tiles: &Arc<FastTiles>,
+) -> Cache<(i32, i32), Arc<SrtmTile>> {
+    let fast = Arc::clone(fast_tiles);
+    Cache::builder()
+        .max_capacity(capacity)
+        .eviction_listener(move |key: Arc<(i32, i32)>, _tile, cause| {
+            // A replaced entry is followed by a store of its replacement.
+            if cause != RemovalCause::Replaced {
+                fast.clear(*key);
+            }
+        })
+        .build()
+}
+
 /// High-level SRTM elevation service with automatic tile caching.
 ///
 /// `SrtmService` manages loading and caching of SRTM tiles, providing a simple
@@ -165,9 +282,14 @@ pub struct SrtmService {
     /// Directory containing .hgt files.
     data_dir: PathBuf,
     /// LRU cache of loaded tiles, keyed by (floor_lat, floor_lon).
+    ///
+    /// The cache owns capacity and eviction. Warm queries do not go through it:
+    /// they read [`FastTiles`], which mirrors the cache's contents.
     tile_cache: Cache<(i32, i32), Arc<SrtmTile>>,
-    /// Number of cache hits.
-    hit_count: AtomicU64,
+    /// Lock-free mirror of the cached tiles, one slot per 1°×1° tile.
+    fast_tiles: Arc<FastTiles>,
+    /// Number of cache hits, sharded to avoid contention between threads.
+    hit_count: ShardedCounter,
     /// Number of cache misses.
     miss_count: AtomicU64,
     /// Optional downloader for auto-downloading missing tiles.
@@ -192,10 +314,12 @@ impl SrtmService {
     /// let service = SrtmService::new("/data/srtm", 100);
     /// ```
     pub fn new<P: AsRef<Path>>(data_dir: P, cache_size: u64) -> Self {
+        let fast_tiles = Arc::new(FastTiles::new());
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
-            tile_cache: Cache::builder().max_capacity(cache_size).build(),
-            hit_count: AtomicU64::new(0),
+            tile_cache: build_tile_cache(cache_size, &fast_tiles),
+            fast_tiles,
+            hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
             #[cfg(feature = "download")]
             downloader: None,
@@ -244,16 +368,10 @@ impl SrtmService {
     /// }
     /// ```
     pub fn get_elevation(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
-        match self.load_tile_for_coords(lat, lon) {
-            Ok(tile) => {
-                let v = tile.get_elevation(lat, lon)?;
-                Ok(if v == VOID_VALUE { None } else { Some(v) })
-            }
-            Err(SrtmError::FileNotFound { .. }) | Err(SrtmError::TileNotAvailable { .. }) => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+        self.with_tile_for_coords(lat, lon, |tile| {
+            let v = tile.get_elevation(lat, lon)?;
+            Ok(if v == VOID_VALUE { None } else { Some(v) })
+        })
     }
 
     /// Get elevation using floor-based rounding (srtm.py compatible).
@@ -273,16 +391,10 @@ impl SrtmService {
     /// - `Ok(None)` - void data, missing tile, or tile not available
     /// - `Err(...)` - coordinates out of bounds, corrupted file, or I/O error
     pub fn get_elevation_floor(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
-        match self.load_tile_for_coords(lat, lon) {
-            Ok(tile) => {
-                let v = tile.get_elevation_floor(lat, lon)?;
-                Ok(if v == VOID_VALUE { None } else { Some(v) })
-            }
-            Err(SrtmError::FileNotFound { .. }) | Err(SrtmError::TileNotAvailable { .. }) => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+        self.with_tile_for_coords(lat, lon, |tile| {
+            let v = tile.get_elevation_floor(lat, lon)?;
+            Ok(if v == VOID_VALUE { None } else { Some(v) })
+        })
     }
 
     /// Get elevation for the given coordinates using bilinear interpolation.
@@ -310,13 +422,7 @@ impl SrtmService {
     /// }
     /// ```
     pub fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> {
-        match self.load_tile_for_coords(lat, lon) {
-            Ok(tile) => tile.get_elevation_interpolated(lat, lon),
-            Err(SrtmError::FileNotFound { .. }) | Err(SrtmError::TileNotAvailable { .. }) => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+        self.with_tile_for_coords(lat, lon, |tile| tile.get_elevation_interpolated(lat, lon))
     }
 
     /// Get elevations for a batch of coordinates.
@@ -479,28 +585,68 @@ impl SrtmService {
         results
     }
 
-    /// Validate coordinates and load the appropriate tile.
-    fn load_tile_for_coords(&self, lat: f64, lon: f64) -> Result<Arc<SrtmTile>> {
-        // Validate coordinates
-        if !(-60.0..=60.0).contains(&lat) {
+    /// Validate coordinates, find their tile and run `f` on it.
+    ///
+    /// Missing tiles give `Ok(None)`. Warm tiles are read from the fast table
+    /// without touching the cache or any shared reference count.
+    #[inline]
+    fn with_tile_for_coords<T>(
+        &self,
+        lat: f64,
+        lon: f64,
+        f: impl FnOnce(&SrtmTile) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        if !(-60.0..=60.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return Err(SrtmError::OutOfBounds { lat, lon });
         }
-        if !(-180.0..=180.0).contains(&lon) {
-            return Err(SrtmError::OutOfBounds { lat, lon });
-        }
-
-        // Compute tile key directly — no heap allocation
         let key = (lat.floor() as i32, lon.floor() as i32);
 
-        // Load tile (from cache or disk)
-        self.load_tile(key)
+        if let Some(slot) = self.fast_tiles.slot(key) {
+            let guard = slot.load();
+            if let Some(tile) = guard.as_deref() {
+                if self.hit_count.increment() & (TOUCH_EVERY - 1) == 0 {
+                    // Keep moka's eviction policy aware this tile is in use.
+                    let _ = self.tile_cache.get(&key);
+                }
+                return f(tile);
+            }
+        }
+
+        match self.load_tile(key) {
+            Ok(tile) => f(&tile),
+            Err(SrtmError::FileNotFound { .. }) | Err(SrtmError::TileNotAvailable { .. }) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Publish a cached tile in the fast table.
+    fn publish_fast(&self, key: (i32, i32), tile: &Arc<SrtmTile>) {
+        let Some(slot) = self.fast_tiles.slot(key) else {
+            return;
+        };
+        slot.store(Some(Arc::clone(tile)));
+        // If the cache dropped the tile between insert and store, its eviction
+        // listener may already have run: undo the store so the slot never
+        // outlives the cache entry.
+        if !self.tile_cache.contains_key(&key) {
+            slot.compare_and_swap(tile, None::<Arc<SrtmTile>>);
+        }
     }
 
     /// Load a tile from cache, disk, or download if enabled.
     fn load_tile(&self, key: (i32, i32)) -> Result<Arc<SrtmTile>> {
         // Check cache first — no heap allocation for the key
+        if let Some(slot) = self.fast_tiles.slot(key) {
+            if let Some(tile) = slot.load_full() {
+                self.hit_count.increment();
+                return Ok(tile);
+            }
+        }
         if let Some(tile) = self.tile_cache.get(&key) {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
+            self.hit_count.increment();
+            self.publish_fast(key, &tile);
             return Ok(tile);
         }
 
@@ -536,8 +682,9 @@ impl SrtmService {
 
         let tile = Arc::new(SrtmTile::from_file_with_coords(&path, key.0, key.1)?);
 
-        // Insert into cache
+        // Insert into cache, then make it visible to the fast path
         self.tile_cache.insert(key, tile.clone());
+        self.publish_fast(key, &tile);
 
         Ok(tile)
     }
@@ -587,7 +734,7 @@ impl SrtmService {
     pub fn cache_stats(&self) -> CacheStats {
         CacheStats {
             entry_count: self.tile_cache.entry_count(),
-            hit_count: self.hit_count.load(Ordering::Relaxed),
+            hit_count: self.hit_count.sum(),
             miss_count: self.miss_count.load(Ordering::Relaxed),
         }
     }
@@ -610,12 +757,14 @@ impl SrtmService {
     pub fn invalidate_tile(&self, filename: &str) {
         if let Some(key) = filename_to_lat_lon(filename) {
             self.tile_cache.invalidate(&key);
+            self.fast_tiles.clear(key);
         }
     }
 
     /// Clear all tiles from the cache.
     pub fn clear_cache(&self) {
         self.tile_cache.invalidate_all();
+        self.fast_tiles.clear_all();
     }
 
     /// Scan the data directory for `.hgt` and `.hgt.zip` files.
@@ -927,10 +1076,12 @@ impl SrtmServiceBuilder {
             None => None,
         };
 
+        let fast_tiles = Arc::new(FastTiles::new());
         Ok(SrtmService {
             data_dir: self.data_dir,
-            tile_cache: Cache::builder().max_capacity(self.cache_size).build(),
-            hit_count: AtomicU64::new(0),
+            tile_cache: build_tile_cache(self.cache_size, &fast_tiles),
+            fast_tiles,
+            hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
             downloader,
         })
@@ -939,10 +1090,12 @@ impl SrtmServiceBuilder {
     /// Build the [`SrtmService`].
     #[cfg(not(feature = "download"))]
     pub fn build(self) -> SrtmService {
+        let fast_tiles = Arc::new(FastTiles::new());
         SrtmService {
             data_dir: self.data_dir,
-            tile_cache: Cache::builder().max_capacity(self.cache_size).build(),
-            hit_count: AtomicU64::new(0),
+            tile_cache: build_tile_cache(self.cache_size, &fast_tiles),
+            fast_tiles,
+            hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
         }
     }
@@ -1149,6 +1302,73 @@ mod tests {
 
         let empty_stats = CacheStats::default();
         assert_eq!(empty_stats.hit_rate(), 0.0);
+    }
+
+    #[test]
+    fn test_fast_path_follows_eviction() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_tile(temp_dir.path(), "N35E138.hgt", 100);
+        create_test_tile(temp_dir.path(), "N36E138.hgt", 200);
+
+        let service = SrtmService::new(temp_dir.path(), 1);
+        for _ in 0..50 {
+            assert_eq!(service.get_elevation(35.5, 138.5).unwrap(), Some(100));
+            assert_eq!(service.get_elevation(36.5, 138.5).unwrap(), Some(200));
+        }
+        service.tile_cache.run_pending_tasks();
+        assert!(service.tile_cache.entry_count() <= 1);
+
+        // Every fast-path slot must belong to a tile the cache still holds.
+        for key in [(35, 138), (36, 138)] {
+            let in_fast = service.fast_tiles.slot(key).unwrap().load().is_some();
+            if in_fast {
+                assert!(service.tile_cache.contains_key(&key), "stale slot {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalidate_tile_reloads_file() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_tile(temp_dir.path(), "N35E138.hgt", 100);
+        let service = SrtmService::new(temp_dir.path(), 10);
+        assert_eq!(service.get_elevation(35.5, 138.5).unwrap(), Some(100));
+
+        // Replace the file (new inode, so the old mapping stays valid).
+        fs::remove_file(temp_dir.path().join("N35E138.hgt")).unwrap();
+        create_test_tile(temp_dir.path(), "N35E138.hgt", 300);
+
+        // Still served from the cached tile until it is invalidated.
+        assert_eq!(service.get_elevation(35.5, 138.5).unwrap(), Some(100));
+        service.invalidate_tile("N35E138.hgt");
+        assert_eq!(service.get_elevation(35.5, 138.5).unwrap(), Some(300));
+    }
+
+    #[test]
+    fn test_concurrent_queries() {
+        let temp_dir = TempDir::new().unwrap();
+        for (i, name) in ["N35E138.hgt", "N35E139.hgt", "N36E138.hgt"]
+            .iter()
+            .enumerate()
+        {
+            create_test_tile(temp_dir.path(), name, 100 * (i as i16 + 1));
+        }
+        // Capacity 2 with 3 tiles forces evictions while threads read.
+        let service = SrtmService::new(temp_dir.path(), 2);
+        let points = [(35.5, 138.5, 100), (35.5, 139.5, 200), (36.5, 138.5, 300)];
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let service = &service;
+                s.spawn(move || {
+                    for i in 0..2000 {
+                        let (lat, lon, want) = points[(i + t) % points.len()];
+                        assert_eq!(service.get_elevation(lat, lon).unwrap(), Some(want));
+                    }
+                });
+            }
+        });
+        let stats = service.cache_stats();
+        assert_eq!(stats.hit_count + stats.miss_count, 8000);
     }
 
     #[test]
