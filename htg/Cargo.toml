@@ -16,6 +16,7 @@ download = ["dep:reqwest", "dep:flate2"]
 geojson = ["dep:geojson"]
 
 [dependencies]
+arc-swap = "1.7"
 memmap2 = "0.9"
 moka = { version = "0.12", features = ["sync"] }
 thiserror = "1.0"

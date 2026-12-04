@@ -80,6 +80,7 @@ Return Option<elevation> (None for void/missing)
 ### Core Dependencies (htg library)
 - `memmap2` - Memory-mapped file I/O
 - `moka` - LRU cache with async support
+- `arc-swap` - Lock-free tile slots for the warm query path
 - `thiserror` - Error handling
 - `zip` - ZIP archive extraction for `.hgt.zip` support
 
@@ -355,6 +356,7 @@ fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> 
 - Key: filename (String)
 - Value: `Arc<SrtmTile>` (shared ownership for concurrent access)
 - Eviction: LRU (least recently used)
+- Warm fast path: a dense `FastTiles` table (one `arc_swap::ArcSwapOption` slot per 1° tile) mirrors moka's contents, so warm queries do one atomic load with no moka lookup and no `Arc` refcount traffic. moka's eviction listener clears slots; 1 in 64 fast hits touches moka to keep its eviction policy informed. Hit counts use a sharded counter.
 
 ## Testing
 
