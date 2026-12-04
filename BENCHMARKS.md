@@ -72,6 +72,25 @@ tile takes about 14 MB, so set `HTG_CHUNK_CACHE_MB` to cover the area you
 query. The design and the alternatives measured are in
 [docs/compression-study.md](docs/compression-study.md).
 
+### Unreleased: pack warm path (#95)
+
+Same Alps program, v0.5.0 against this change, median of 3 interleaved runs,
+best of 5 passes over 200,000 points, 512 MB chunk budget. Answers are
+bit-identical across versions and between `.hgt` and pack.
+
+| Workload | v0.5.0 `.hgt` | v0.5.0 pack | now `.hgt` | now pack |
+|---|---|---|---|---|
+| Random over 25 tiles, nearest, 1 thread | 201 ns | 314 ns | 204 ns | **157 ns** |
+| Random over 25 tiles, interpolated, 1 thread | 246 ns | 394 ns | 232 ns | **188 ns** |
+| Random over 25 tiles, nearest, 4 threads | 71 ns | 110 ns | 70 ns | **53 ns** |
+| Within 0.3°, nearest, 1 thread | 70 ns | 91 ns | 73 ns | **41 ns** |
+| Within 0.3°, interpolated, 1 thread | 85 ns | 170 ns | 64 ns | **49 ns** |
+| Within 0.3°, nearest, 4 threads | 27 ns | 27 ns | 25 ns | **15 ns** |
+
+A warm pack is now faster than `.hgt`: its decoded data is about half the
+bytes of a tile (duplicate columns removed), so more of it stays in CPU
+caches, and its lookup chain is as short as the `.hgt` one.
+
 ## Benchmark Suite
 
 We provide three benchmark scripts in the `benchmarks/` directory:

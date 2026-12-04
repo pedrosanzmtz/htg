@@ -1,12 +1,17 @@
 //! Reading packs: tile lookup, chunk decoding and the decoded-chunk cache.
+//!
+//!
+//! Decoded chunks are thin reference-counted buffers with a fixed row stride
+//! of one chunk edge, so a warm read goes slot -> samples with no second hop.
+//! CLOCK reference bits live in a side table.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use arc_swap::ArcSwapOption;
 use memmap2::Mmap;
 
 use super::chunk;
@@ -17,38 +22,169 @@ use super::format::{
 };
 use crate::counter::ShardedCounter;
 use crate::error::{Result, SrtmError};
+use crate::fastmath::{floor_i32, floor_pos, round_pos};
 use crate::filename::coords_to_filename;
 use crate::tile::VOID_VALUE;
 
 /// Default budget for decoded chunks, per pack.
 pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Bookkeeping overhead counted per cached chunk, on top of its samples.
-const CHUNK_OVERHEAD: usize = 64;
+// ---------------------------------------------------------------------------
+// decoded chunk buffers
+// ---------------------------------------------------------------------------
 
-/// A decoded chunk.
-struct Chunk {
-    data: Box<[i16]>,
-    width: usize,
-    /// CLOCK reference bit: set on use, cleared by the eviction sweep.
-    referenced: AtomicBool,
-}
+mod samples {
+    use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+    use std::ptr::NonNull;
+    use std::sync::atomic::{fence, AtomicUsize, Ordering};
 
-impl Chunk {
-    fn bytes(&self) -> usize {
-        self.data.len() * 2 + CHUNK_OVERHEAD
+    /// Samples start this many bytes into the allocation (one cache line).
+    const DATA_OFFSET: usize = 64;
+
+    #[repr(C, align(64))]
+    pub(super) struct Header {
+        rc: AtomicUsize,
+        len: usize,
+    }
+
+    /// One allocation: a 64-byte header, then `len` samples. The pointer in
+    /// an `ArcSwap` slot leads straight to the samples; no second hop.
+    pub(super) struct Samples(NonNull<Header>);
+
+    // SAFETY: the buffer is immutable once published; the count is atomic.
+    unsafe impl Send for Samples {}
+    unsafe impl Sync for Samples {}
+
+    impl Samples {
+        fn layout(len: usize) -> Layout {
+            Layout::from_size_align(DATA_OFFSET + len * 2, 64).expect("chunk layout")
+        }
+
+        /// Allocate an uninitialised buffer; the caller must write every sample.
+        pub(super) fn new(len: usize) -> Self {
+            let layout = Self::layout(len);
+            // SAFETY: layout has non-zero size.
+            let p = unsafe { alloc(layout) } as *mut Header;
+            let Some(p) = NonNull::new(p) else {
+                handle_alloc_error(layout)
+            };
+            // SAFETY: freshly allocated, properly aligned.
+            unsafe {
+                p.as_ptr().write(Header {
+                    rc: AtomicUsize::new(1),
+                    len,
+                });
+            }
+            Samples(p)
+        }
+
+        #[inline(always)]
+        pub(super) fn data(&self) -> *mut i16 {
+            // SAFETY: the allocation is DATA_OFFSET + len*2 bytes.
+            unsafe { (self.0.as_ptr() as *mut u8).add(DATA_OFFSET) as *mut i16 }
+        }
+
+        pub(super) fn len(&self) -> usize {
+            // SAFETY: header is valid while self lives.
+            unsafe { (*self.0.as_ptr()).len }
+        }
+
+        pub(super) fn as_mut_slice(&mut self) -> &mut [i16] {
+            // SAFETY: called before the buffer is shared.
+            unsafe { std::slice::from_raw_parts_mut(self.data(), self.len()) }
+        }
+
+        pub(super) fn bytes(&self) -> usize {
+            DATA_OFFSET + self.len() * 2
+        }
+
+        /// # Safety
+        /// `off < len`.
+        #[inline(always)]
+        pub(super) unsafe fn get(&self, off: usize) -> i16 {
+            debug_assert!(off < self.len());
+            *self.data().add(off)
+        }
+    }
+
+    impl Clone for Samples {
+        fn clone(&self) -> Self {
+            // SAFETY: header is valid while self lives.
+            unsafe { (*self.0.as_ptr()).rc.fetch_add(1, Ordering::Relaxed) };
+            Samples(self.0)
+        }
+    }
+
+    impl Drop for Samples {
+        fn drop(&mut self) {
+            // SAFETY: header is valid until the count reaches zero.
+            unsafe {
+                if (*self.0.as_ptr()).rc.fetch_sub(1, Ordering::Release) == 1 {
+                    fence(Ordering::Acquire);
+                    let len = (*self.0.as_ptr()).len;
+                    dealloc(self.0.as_ptr() as *mut u8, Self::layout(len));
+                }
+            }
+        }
+    }
+
+    // SAFETY: into_ptr/from_ptr round-trip the same pointer and keep the count.
+    unsafe impl arc_swap::RefCnt for Samples {
+        type Base = Header;
+        fn into_ptr(me: Self) -> *mut Header {
+            let p = me.0.as_ptr();
+            std::mem::forget(me);
+            p
+        }
+        fn as_ptr(me: &Self) -> *mut Header {
+            me.0.as_ptr()
+        }
+        unsafe fn from_ptr(ptr: *const Header) -> Self {
+            Samples(NonNull::new_unchecked(ptr as *mut Header))
+        }
     }
 }
 
+use samples::Samples;
+type FlatSlot = arc_swap::ArcSwapAny<Option<Samples>>;
+
+// ---------------------------------------------------------------------------
+// tile state
+// ---------------------------------------------------------------------------
+
 /// A validated tile of the pack, with its decoded-chunk slots.
-struct TileInfo {
-    th: TileHeader,
+///
+/// Fields a warm query needs come first so they share cache lines.
+pub(crate) struct TileInfo {
     /// Full column -> stored column.
     colmap: Box<[u16]>,
+    /// `(samples - 1) as f64`.
+    m: f64,
+    /// `samples - 1`.
+    nm1: usize,
+    ncx: usize,
+    log2: u32,
+
+    slots: Box<[FlatSlot]>,
+
+    /// CLOCK reference bits, one byte per chunk.
+    refbits: Box<[AtomicU8]>,
+
+    /// The pack this tile belongs to. Valid for the tile's whole life: the
+    /// tile is owned by that `PackInner`, which lives in a `Box`.
+    pack: *const PackInner,
+    dir_idx: u32,
+    nchunks: usize,
+
+    th: TileHeader,
     index_off: usize,
     payload_off: usize,
-    slots: Box<[ArcSwapOption<Chunk>]>,
 }
+
+// SAFETY: the raw pointer refers to the PackInner that owns this tile; all
+// shared mutation is atomic or guarded by PackInner's locks.
+unsafe impl Send for TileInfo {}
+unsafe impl Sync for TileInfo {}
 
 /// Counters for a pack's decoded-chunk cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,7 +220,7 @@ pub struct PackTileInfo {
 
 /// A lazily validated tile: its info, or why it can't be used
 /// (an empty message means the pack has no such tile).
-type TileSlot = std::result::Result<Arc<TileInfo>, String>;
+type TileSlot = std::result::Result<Box<TileInfo>, String>;
 
 #[derive(Default)]
 struct Clock {
@@ -92,12 +228,8 @@ struct Clock {
     used: usize,
 }
 
-/// A read-only `.htgpack` file: compressed SRTM tiles for a region.
-///
-/// Opening a pack maps it and checks its header. Each tile is validated the
-/// first time it is used. Queries decode the 64×64 chunk they need and keep
-/// decoded chunks in memory up to a byte budget; warm reads take no lock.
-pub struct Pack {
+/// The pack itself. Boxed inside [`Pack`] so tiles can point back to it.
+pub(crate) struct PackInner {
     path: PathBuf,
     map: Mmap,
     header: Header,
@@ -107,6 +239,15 @@ pub struct Pack {
     hits: ShardedCounter,
     misses: AtomicU64,
     evictions: AtomicU64,
+}
+
+/// A read-only `.htgpack` file: compressed SRTM tiles for a region.
+///
+/// Opening a pack maps it and checks its header. Each tile is validated the
+/// first time it is used. Queries decode the 64×64 chunk they need and keep
+/// decoded chunks in memory up to a byte budget; warm reads take no lock.
+pub struct Pack {
+    inner: Box<PackInner>,
 }
 
 fn invalid(path: &Path, msg: impl std::fmt::Display) -> SrtmError {
@@ -145,18 +286,117 @@ impl Pack {
         }
         let cells = usize::from(header.n_lat) * usize::from(header.n_lon);
         Ok(Self {
-            path,
-            map,
-            header,
-            tiles: (0..cells).map(|_| OnceLock::new()).collect(),
-            budget: chunk_cache_bytes,
-            clock: Mutex::new(Clock::default()),
-            hits: ShardedCounter::new(),
-            misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
+            inner: Box::new(PackInner {
+                path,
+                map,
+                header,
+                tiles: (0..cells).map(|_| OnceLock::new()).collect(),
+                budget: chunk_cache_bytes,
+                clock: Mutex::new(Clock::default()),
+                hits: ShardedCounter::new(),
+                misses: AtomicU64::new(0),
+                evictions: AtomicU64::new(0),
+            }),
         })
     }
+    /// Path the pack was opened from.
+    pub fn path(&self) -> &Path {
+        self.inner.path()
+    }
 
+    /// Samples per tile edge (3601 for SRTM1, 1201 for SRTM3).
+    pub fn samples(&self) -> usize {
+        self.inner.samples()
+    }
+
+    /// Chunk edge in samples.
+    pub fn chunk_size(&self) -> usize {
+        self.inner.chunk_size()
+    }
+
+    /// Size of the pack file in bytes.
+    pub fn file_len(&self) -> u64 {
+        self.inner.file_len()
+    }
+
+    /// The pack's JSON metadata, if any.
+    pub fn metadata(&self) -> Option<&str> {
+        self.inner.metadata()
+    }
+
+    /// South-west corners of every tile in the pack, sorted.
+    pub fn tiles(&self) -> Vec<(i32, i32)> {
+        self.inner.tiles()
+    }
+
+    /// True if the pack holds the tile with south-west corner `(lat, lon)`.
+    #[inline]
+    pub fn contains_tile(&self, lat: i32, lon: i32) -> bool {
+        self.inner.contains_tile(lat, lon)
+    }
+
+    /// True if the pack holds the tile containing this coordinate.
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        self.inner.contains(lat, lon)
+    }
+
+    /// Nearest-sample elevation, identical to [`crate::SrtmTile::get_elevation`]
+    /// on the original tile. `None` for void samples; an error if the pack
+    /// does not hold the tile.
+    pub fn get_elevation(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
+        self.inner.get_elevation(lat, lon)
+    }
+
+    /// Floor-rounded elevation, as [`crate::SrtmTile::get_elevation_floor`].
+    pub fn get_elevation_floor(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
+        self.inner.get_elevation_floor(lat, lon)
+    }
+
+    /// Bilinear elevation, as [`crate::SrtmTile::get_elevation_interpolated`].
+    pub fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> {
+        self.inner.get_elevation_interpolated(lat, lon)
+    }
+
+    /// Size and layout of a tile.
+    pub fn tile_info(&self, lat: i32, lon: i32) -> Result<PackTileInfo> {
+        self.inner.tile_info(lat, lon)
+    }
+
+    /// Decode a whole tile, bypassing the chunk cache.
+    ///
+    /// Returns `samples * samples` elevations in `.hgt` order (north to south,
+    /// west to east), bit-identical to the tile the pack was built from.
+    pub fn decode_tile(&self, lat: i32, lon: i32) -> Result<Vec<i16>> {
+        self.inner.decode_tile(lat, lon)
+    }
+
+    /// Check a tile's payload checksum and that every chunk decodes.
+    pub fn verify_tile(&self, lat: i32, lon: i32) -> Result<()> {
+        self.inner.verify_tile(lat, lon)
+    }
+
+    /// Decode every chunk of a tile into the cache (up to the budget).
+    pub fn preload_tile(&self, lat: i32, lon: i32) -> Result<()> {
+        self.inner.preload_tile(lat, lon)
+    }
+
+    /// Drop every decoded chunk.
+    pub fn clear_cache(&self) {
+        self.inner.clear_cache()
+    }
+
+    /// Cache counters.
+    pub fn stats(&self) -> PackStats {
+        self.inner.stats()
+    }
+
+    /// The validated tile with south-west corner `(lat, lon)`.
+    pub(crate) fn tile(&self, lat: i32, lon: i32) -> Result<&TileInfo> {
+        self.inner.tile(lat, lon)
+    }
+}
+
+impl PackInner {
     /// Path the pack was opened from.
     pub fn path(&self) -> &Path {
         &self.path
@@ -224,14 +464,14 @@ impl Pack {
             && self.contains_tile(lat.floor() as i32, lon.floor() as i32)
     }
 
-    fn tile(&self, lat: i32, lon: i32) -> Result<(usize, &TileInfo)> {
+    pub(crate) fn tile(&self, lat: i32, lon: i32) -> Result<&TileInfo> {
         let not_available = || SrtmError::TileNotAvailable {
             filename: coords_to_filename(lat, lon),
         };
         let idx = self.header.dir_index(lat, lon).ok_or_else(not_available)?;
         let info = self.tiles[idx].get_or_init(|| self.load_tile(idx));
         match info {
-            Ok(info) => Ok((idx, info)),
+            Ok(info) => Ok(info),
             Err(e) if e.is_empty() => Err(not_available()),
             Err(e) => Err(invalid(
                 &self.path,
@@ -331,12 +571,21 @@ impl Pack {
         if prev as usize != payload_len {
             return Err("chunk index does not end at the payload length".into());
         }
-        Ok(Arc::new(TileInfo {
-            th,
+
+        Ok(Box::new(TileInfo {
             colmap,
+            m: (n - 1) as f64,
+            nm1: n - 1,
+            ncx: usize::from(th.ncx),
+            log2: u32::from(self.header.chunk_log2),
+            slots: (0..nchunks).map(|_| FlatSlot::new(None)).collect(),
+            refbits: (0..nchunks).map(|_| AtomicU8::new(0)).collect(),
+            pack: self as *const PackInner,
+            dir_idx: idx as u32,
+            nchunks,
+            th,
             index_off,
             payload_off,
-            slots: (0..nchunks).map(|_| ArcSwapOption::empty()).collect(),
         }))
     }
 
@@ -350,6 +599,13 @@ impl Pack {
         (x0, y0, c.min(w - x0), c.min(n - y0))
     }
 
+    fn chunk_payload(&self, t: &TileInfo, ci: usize) -> &[u8] {
+        let a = rd_u32(&self.map, t.index_off + ci * 4) as usize;
+        let b = rd_u32(&self.map, t.index_off + ci * 4 + 4) as usize;
+        &self.map[t.payload_off + a..t.payload_off + b]
+    }
+
+    /// Decode chunk `ci` densely (`cw * ch` samples, row stride `cw`).
     fn decode_chunk_into(
         &self,
         t: &TileInfo,
@@ -358,99 +614,49 @@ impl Pack {
         scratch: &mut Vec<i16>,
     ) -> Result<(usize, usize)> {
         let (_, _, cw, ch) = self.chunk_rect(t, ci);
-        let a = rd_u32(&self.map, t.index_off + ci * 4) as usize;
-        let b = rd_u32(&self.map, t.index_off + ci * 4 + 4) as usize;
-        let payload = &self.map[t.payload_off + a..t.payload_off + b];
+        let payload = self.chunk_payload(t, ci);
         if !chunk::decode(t.th.coeffs, cw, ch, payload, &mut dst[..cw * ch], scratch) {
             return Err(invalid(&self.path, format!("corrupt chunk {ci}")));
         }
         Ok((cw, ch))
     }
 
-    /// Read one sample (full-grid row and column), decoding its chunk if needed.
-    #[inline]
-    fn sample(&self, dir_idx: usize, t: &TileInfo, row: usize, col: usize) -> Result<i16> {
-        let n = usize::from(t.th.samples);
-        let row = row.min(n - 1);
-        let scol = usize::from(t.colmap[col.min(n - 1)]);
-        let log2 = self.header.chunk_log2;
-        let (cx, cy) = (scol >> log2, row >> log2);
-        let ci = cy * usize::from(t.th.ncx) + cx;
-        let (ry, rx) = (row - (cy << log2), scol - (cx << log2));
-
-        {
-            let guard = t.slots[ci].load();
-            if let Some(chunk) = guard.as_deref() {
-                if !chunk.referenced.load(Ordering::Relaxed) {
-                    chunk.referenced.store(true, Ordering::Relaxed);
-                }
-                self.hits.increment();
-                return Ok(chunk.data[ry * chunk.width + rx]);
-            }
-        }
-
-        let chunk = self.fill(dir_idx, t, ci)?;
-        Ok(chunk.data[ry * chunk.width + rx])
-    }
-
-    /// Decode a missing chunk and publish it in its slot.
-    fn fill(&self, dir_idx: usize, t: &TileInfo, ci: usize) -> Result<Arc<Chunk>> {
-        self.misses.fetch_add(1, Ordering::Relaxed);
+    /// Decode chunk `ci` with a fixed row stride of one chunk edge:
+    /// `dst` holds `C * ch` samples, sample (y, x) at `y * C + x`.
+    fn decode_chunk_strided(&self, t: &TileInfo, ci: usize, dst: &mut [i16]) -> Result<()> {
         let c = self.chunk_size();
-        let mut buf = vec![0i16; c * c];
-        let mut scratch = Vec::new();
-        let (cw, ch) = self.decode_chunk_into(t, ci, &mut buf, &mut scratch)?;
-        buf.truncate(cw * ch);
-        let chunk = Arc::new(Chunk {
-            data: buf.into_boxed_slice(),
-            width: cw,
-            referenced: AtomicBool::new(true),
+        let (_, _, cw, ch) = self.chunk_rect(t, ci);
+        let payload = self.chunk_payload(t, ci);
+        let ok = SCRATCH.with(|s| {
+            let s = &mut *s.borrow_mut();
+            if cw == c {
+                chunk::decode(t.th.coeffs, cw, ch, payload, &mut dst[..c * ch], &mut s.0)
+            } else {
+                s.1.clear();
+                s.1.resize(cw * ch, 0);
+                let (res, tmp) = (&mut s.0, &mut s.1);
+                if !chunk::decode(t.th.coeffs, cw, ch, payload, tmp, res) {
+                    return false;
+                }
+                for y in 0..ch {
+                    dst[y * c..y * c + cw].copy_from_slice(&tmp[y * cw..(y + 1) * cw]);
+                    dst[y * c + cw..(y + 1) * c].fill(0);
+                }
+                true
+            }
         });
-
-        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
-        // Another thread may have decoded the same chunk meanwhile.
-        if let Some(existing) = t.slots[ci].load_full() {
-            return Ok(existing);
-        }
-        t.slots[ci].store(Some(Arc::clone(&chunk)));
-        clock.used += chunk.bytes();
-        clock.queue.push_back((dir_idx as u32, ci as u32));
-        self.evict_locked(&mut clock);
-        Ok(chunk)
-    }
-
-    /// CLOCK sweep: drop unreferenced chunks until within budget.
-    fn evict_locked(&self, clock: &mut Clock) {
-        while clock.used > self.budget {
-            let Some((ti, ci)) = clock.queue.pop_front() else {
-                break;
-            };
-            let Some(Ok(info)) = self.tiles[ti as usize].get() else {
-                continue;
-            };
-            let slot = &info.slots[ci as usize];
-            let Some(chunk) = slot.load_full() else {
-                continue;
-            };
-            if chunk.referenced.swap(false, Ordering::Relaxed) && clock.queue.len() > 1 {
-                clock.queue.push_back((ti, ci));
-                continue;
-            }
-            slot.store(None);
-            clock.used -= chunk.bytes();
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+        if ok {
+            Ok(())
+        } else {
+            Err(invalid(&self.path, format!("corrupt chunk {ci}")))
         }
     }
 
-    /// Drop every decoded chunk.
-    pub fn clear_cache(&self) {
-        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
-        for (ti, ci) in clock.queue.drain(..) {
-            if let Some(Ok(info)) = self.tiles[ti as usize].get() {
-                info.slots[ci as usize].store(None);
-            }
+    #[inline(always)]
+    fn count_hit(&self) {
+        {
+            self.hits.increment();
         }
-        clock.used = 0;
     }
 
     /// Cache counters.
@@ -465,71 +671,45 @@ impl Pack {
         }
     }
 
-    fn locate(&self, lat: f64, lon: f64) -> Result<(usize, &TileInfo, f64, f64)> {
-        if !lat.is_finite() || !lon.is_finite() {
+    fn locate(&self, lat: f64, lon: f64) -> Result<(&TileInfo, f64, f64)> {
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
             return Err(SrtmError::OutOfBounds { lat, lon });
         }
-        let (la, lo) = (lat.floor(), lon.floor());
-        let (idx, t) = self.tile(la as i32, lo as i32)?;
-        Ok((idx, t, lat - la, lon - lo))
-    }
-
-    fn nearest(&self, lat: f64, lon: f64, round: fn(f64) -> f64) -> Result<Option<i16>> {
-        let (idx, t, lat_frac, lon_frac) = self.locate(lat, lon)?;
-        let m = (usize::from(t.th.samples) - 1) as f64;
-        let row = round((1.0 - lat_frac) * m) as usize;
-        let col = round(lon_frac * m) as usize;
-        let v = self.sample(idx, t, row, col)?;
-        Ok((v != VOID_VALUE).then_some(v))
+        let (la, lo) = (floor_i32(lat), floor_i32(lon));
+        let t = self.tile(la, lo)?;
+        Ok((t, lat - f64::from(la), lon - f64::from(lo)))
     }
 
     /// Nearest-sample elevation, identical to [`crate::SrtmTile::get_elevation`]
     /// on the original tile. `None` for void samples; an error if the pack
     /// does not hold the tile.
     pub fn get_elevation(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
-        self.nearest(lat, lon, f64::round)
+        let (t, lat_frac, lon_frac) = self.locate(lat, lon)?;
+        t.nearest(lat_frac, lon_frac, false)
     }
 
     /// Floor-rounded elevation, as [`crate::SrtmTile::get_elevation_floor`].
     pub fn get_elevation_floor(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
-        self.nearest(lat, lon, f64::floor)
+        let (t, lat_frac, lon_frac) = self.locate(lat, lon)?;
+        t.nearest(lat_frac, lon_frac, true)
     }
 
     /// Bilinear elevation, as [`crate::SrtmTile::get_elevation_interpolated`].
     pub fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> {
-        let (idx, t, lat_frac, lon_frac) = self.locate(lat, lon)?;
-        let n = usize::from(t.th.samples);
-        let m = (n - 1) as f64;
-        let row_pos = (1.0 - lat_frac) * m;
-        let col_pos = lon_frac * m;
-        let row0 = row_pos.floor() as usize;
-        let col0 = col_pos.floor() as usize;
-        let row1 = (row0 + 1).min(n - 1);
-        let col1 = (col0 + 1).min(n - 1);
-        let row_weight = row_pos - row0 as f64;
-        let col_weight = col_pos - col0 as f64;
-        let v00 = self.sample(idx, t, row0, col0)?;
-        let v10 = self.sample(idx, t, row0, col1)?;
-        let v01 = self.sample(idx, t, row1, col0)?;
-        let v11 = self.sample(idx, t, row1, col1)?;
-        if [v00, v10, v01, v11].contains(&VOID_VALUE) {
-            return Ok(None);
-        }
-        let v0 = f64::from(v00) + (f64::from(v10) - f64::from(v00)) * col_weight;
-        let v1 = f64::from(v01) + (f64::from(v11) - f64::from(v01)) * col_weight;
-        Ok(Some(v0 + (v1 - v0) * row_weight))
+        let (t, lat_frac, lon_frac) = self.locate(lat, lon)?;
+        t.interpolated(lat_frac, lon_frac)
     }
 
     /// Size and layout of a tile.
     pub fn tile_info(&self, lat: i32, lon: i32) -> Result<PackTileInfo> {
-        let (idx, t) = self.tile(lat, lon)?;
-        let (_, head_len, _) = self.dir_entry(idx);
+        let t = self.tile(lat, lon)?;
+        let (_, head_len, _) = self.dir_entry(t.dir_idx as usize);
         Ok(PackTileInfo {
             lat,
             lon,
             samples: usize::from(t.th.samples),
             unique_cols: usize::from(t.th.unique_cols),
-            chunks: t.slots.len(),
+            chunks: t.nchunks,
             stored_bytes: u64::from(head_len) + u64::from(t.th.payload_len),
         })
     }
@@ -539,14 +719,14 @@ impl Pack {
     /// Returns `samples * samples` elevations in `.hgt` order (north to south,
     /// west to east), bit-identical to the tile the pack was built from.
     pub fn decode_tile(&self, lat: i32, lon: i32) -> Result<Vec<i16>> {
-        let (_, t) = self.tile(lat, lon)?;
+        let t = self.tile(lat, lon)?;
         let n = usize::from(t.th.samples);
         let w = usize::from(t.th.unique_cols);
         let mut grid = vec![0i16; w * n];
         let c = self.chunk_size();
         let mut buf = vec![0i16; c * c];
         let mut scratch = Vec::new();
-        for ci in 0..t.slots.len() {
+        for ci in 0..t.nchunks {
             let (x0, y0, _, _) = self.chunk_rect(t, ci);
             let (cw, ch) = self.decode_chunk_into(t, ci, &mut buf, &mut scratch)?;
             for y in 0..ch {
@@ -566,7 +746,7 @@ impl Pack {
 
     /// Check a tile's payload checksum and that every chunk decodes.
     pub fn verify_tile(&self, lat: i32, lon: i32) -> Result<()> {
-        let (_, t) = self.tile(lat, lon)?;
+        let t = self.tile(lat, lon)?;
         let start = t.payload_off;
         let payload = &self.map[start..start + t.th.payload_len as usize];
         if crc32c(payload) != t.th.payload_crc {
@@ -583,12 +763,189 @@ impl Pack {
 
     /// Decode every chunk of a tile into the cache (up to the budget).
     pub fn preload_tile(&self, lat: i32, lon: i32) -> Result<()> {
-        let (idx, t) = self.tile(lat, lon)?;
-        for ci in 0..t.slots.len() {
-            if t.slots[ci].load().is_none() {
-                self.fill(idx, t, ci)?;
+        let t = self.tile(lat, lon)?;
+        for ci in 0..t.nchunks {
+            if !t.present(ci) {
+                self.fill(t, ci)?;
             }
         }
         Ok(())
+    }
+}
+
+thread_local! {
+    /// Per-thread decode scratch: (residuals, dense temporary).
+    static SCRATCH: std::cell::RefCell<(Vec<i16>, Vec<i16>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+// ---------------------------------------------------------------------------
+// decoded-chunk cache
+// ---------------------------------------------------------------------------
+
+impl PackInner {
+    fn fill(&self, t: &TileInfo, ci: usize) -> Result<Samples> {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let c = self.chunk_size();
+        let (_, _, _, ch) = self.chunk_rect(t, ci);
+        let mut s = Samples::new(c * ch);
+        self.decode_chunk_strided(t, ci, s.as_mut_slice())?;
+
+        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = t.slots[ci].load_full() {
+            return Ok(existing);
+        }
+        t.refbits[ci].store(1, Ordering::Relaxed);
+        t.slots[ci].store(Some(s.clone()));
+        clock.used += s.bytes();
+        clock.queue.push_back((t.dir_idx, ci as u32));
+        self.evict_locked(&mut clock);
+        Ok(s)
+    }
+
+    fn evict_locked(&self, clock: &mut Clock) {
+        while clock.used > self.budget {
+            let Some((ti, ci)) = clock.queue.pop_front() else {
+                break;
+            };
+            let Some(Ok(info)) = self.tiles[ti as usize].get() else {
+                continue;
+            };
+            let slot = &info.slots[ci as usize];
+            let Some(s) = slot.load_full() else {
+                continue;
+            };
+            if info.refbits[ci as usize].swap(0, Ordering::Relaxed) != 0 && clock.queue.len() > 1 {
+                clock.queue.push_back((ti, ci));
+                continue;
+            }
+            slot.store(None);
+            clock.used -= s.bytes();
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Drop every decoded chunk.
+    pub fn clear_cache(&self) {
+        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        for (ti, ci) in clock.queue.drain(..) {
+            if let Some(Ok(info)) = self.tiles[ti as usize].get() {
+                info.slots[ci as usize].store(None);
+            }
+        }
+        clock.used = 0;
+    }
+}
+
+impl TileInfo {
+    #[inline]
+    fn present(&self, ci: usize) -> bool {
+        self.slots[ci].load().is_some()
+    }
+
+    #[inline(always)]
+    fn read<const K: usize>(&self, ci: usize, at: [(usize, usize); K]) -> Result<[i16; K]> {
+        let log2 = self.log2;
+        {
+            let guard = self.slots[ci].load();
+            if let Some(s) = guard.as_ref() {
+                let r = &self.refbits[ci];
+                if r.load(Ordering::Relaxed) == 0 {
+                    r.store(1, Ordering::Relaxed);
+                }
+                self.pack().count_hit();
+                // SAFETY: ry < chunk rows and rx < C, so the offset is in the buffer.
+                return Ok(at.map(|(ry, rx)| unsafe { s.get((ry << log2) | rx) }));
+            }
+        }
+        let s = self.pack().fill(self, ci)?;
+        // SAFETY: as above.
+        Ok(at.map(|(ry, rx)| unsafe { s.get((ry << log2) | rx) }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// query paths
+// ---------------------------------------------------------------------------
+
+impl TileInfo {
+    #[inline(always)]
+    fn pack(&self) -> &PackInner {
+        // SAFETY: see the field's documentation.
+        unsafe { &*self.pack }
+    }
+
+    /// Read one sample (full-grid row and column), decoding its chunk if needed.
+    #[inline(always)]
+    fn sample(&self, row: usize, col: usize) -> Result<i16> {
+        let row = row.min(self.nm1);
+        let scol = usize::from(self.colmap[col.min(self.nm1)]);
+        let log2 = self.log2;
+        let (cx, cy) = (scol >> log2, row >> log2);
+        let ci = cy * self.ncx + cx;
+        let (ry, rx) = (row - (cy << log2), scol - (cx << log2));
+        Ok(self.read(ci, [(ry, rx)])?[0])
+    }
+
+    /// Nearest (or floor-rounded) sample for a position inside the tile.
+    #[inline(always)]
+    pub(crate) fn nearest(&self, lat_frac: f64, lon_frac: f64, floor: bool) -> Result<Option<i16>> {
+        let (row, col) = if floor {
+            (
+                floor_pos((1.0 - lat_frac) * self.m),
+                floor_pos(lon_frac * self.m),
+            )
+        } else {
+            (
+                round_pos((1.0 - lat_frac) * self.m),
+                round_pos(lon_frac * self.m),
+            )
+        };
+        let v = self.sample(row, col)?;
+        Ok((v != VOID_VALUE).then_some(v))
+    }
+
+    /// Bilinear elevation for a position inside the tile.
+    #[inline(always)]
+    pub(crate) fn interpolated(&self, lat_frac: f64, lon_frac: f64) -> Result<Option<f64>> {
+        let row_pos = (1.0 - lat_frac) * self.m;
+        let col_pos = lon_frac * self.m;
+        let row0 = floor_pos(row_pos);
+        let col0 = floor_pos(col_pos);
+        let row1 = (row0 + 1).min(self.nm1);
+        let col1 = (col0 + 1).min(self.nm1);
+        let row_weight = row_pos - row0 as f64;
+        let col_weight = col_pos - col0 as f64;
+
+        let [v00, v10, v01, v11] = {
+            // All four samples usually sit in one chunk: look it up once.
+            let log2 = self.log2;
+            let row0 = row0.min(self.nm1);
+            let (s0, s1) = (
+                usize::from(self.colmap[col0.min(self.nm1)]),
+                usize::from(self.colmap[col1]),
+            );
+            let (cy, cx) = (row0 >> log2, s0 >> log2);
+            if row1 >> log2 == cy && s1 >> log2 == cx {
+                let ci = cy * self.ncx + cx;
+                let (y0, y1) = (row0 - (cy << log2), row1 - (cy << log2));
+                let (x0, x1) = (s0 - (cx << log2), s1 - (cx << log2));
+                self.read(ci, [(y0, x0), (y0, x1), (y1, x0), (y1, x1)])?
+            } else {
+                [
+                    self.sample(row0, col0)?,
+                    self.sample(row0, col1)?,
+                    self.sample(row1, col0)?,
+                    self.sample(row1, col1)?,
+                ]
+            }
+        };
+
+        if [v00, v10, v01, v11].contains(&VOID_VALUE) {
+            return Ok(None);
+        }
+        let v0 = f64::from(v00) + (f64::from(v10) - f64::from(v00)) * col_weight;
+        let v1 = f64::from(v01) + (f64::from(v11) - f64::from(v01)) * col_weight;
+        Ok(Some(v0 + (v1 - v0) * row_weight))
     }
 }

@@ -34,6 +34,7 @@ use moka::sync::Cache;
 
 use crate::counter::ShardedCounter;
 use crate::error::{Result, SrtmError};
+use crate::fastmath::floor_i32;
 use crate::filename::{coords_to_filename, filename_to_lat_lon};
 use crate::pack::{Pack, DEFAULT_CHUNK_CACHE_BYTES, PACK_EXTENSION};
 use crate::tile::{SrtmTile, VOID_VALUE};
@@ -181,6 +182,33 @@ impl FastTiles {
     }
 }
 
+/// One table for the tiles of every pack.
+///
+/// A slot is null until the tile is first asked for, then either a pointer
+/// to the validated tile inside its pack or `NO_PACK` if no pack holds it.
+/// Packs never change after the service is built, so slots are write-once
+/// and a warm query reads one with a plain load: no pack scan, no directory
+/// read from the mapping, no `OnceLock` check.
+struct PackTable {
+    slots: Box<[std::sync::atomic::AtomicPtr<crate::pack::TileInfo>]>,
+}
+
+const NO_PACK: *mut crate::pack::TileInfo = std::ptr::dangling_mut();
+
+impl PackTable {
+    fn new() -> Self {
+        Self {
+            slots: (0..FAST_ROWS * FAST_COLS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect(),
+        }
+    }
+}
+
+fn pack_table_for(packs: &[Pack]) -> Option<PackTable> {
+    (!packs.is_empty()).then(PackTable::new)
+}
+
 /// Build the tile cache, wired to clear fast-path slots when tiles leave it.
 fn build_tile_cache(
     capacity: u64,
@@ -286,6 +314,8 @@ pub struct SrtmService {
     packs: Vec<Pack>,
     /// Packs that were found but could not be opened.
     pack_errors: Vec<String>,
+    /// Dense tile table over all packs (`None` when no pack is loaded).
+    pack_table: Option<PackTable>,
     /// Optional downloader for auto-downloading missing tiles.
     #[cfg(feature = "download")]
     downloader: Option<Downloader>,
@@ -316,6 +346,7 @@ impl SrtmService {
             fast_tiles,
             hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
+            pack_table: pack_table_for(&packs),
             packs,
             pack_errors,
             #[cfg(feature = "download")]
@@ -365,8 +396,8 @@ impl SrtmService {
     /// }
     /// ```
     pub fn get_elevation(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
-        if let Some(pack) = self.pack_for(lat, lon)? {
-            return pack.get_elevation(lat, lon);
+        if let Some((t, lat_frac, lon_frac)) = self.pack_tile(lat, lon)? {
+            return t.nearest(lat_frac, lon_frac, false);
         }
         self.with_tile_for_coords(lat, lon, |tile| {
             let v = tile.get_elevation(lat, lon)?;
@@ -391,8 +422,8 @@ impl SrtmService {
     /// - `Ok(None)` - void data, missing tile, or tile not available
     /// - `Err(...)` - coordinates out of bounds, corrupted file, or I/O error
     pub fn get_elevation_floor(&self, lat: f64, lon: f64) -> Result<Option<i16>> {
-        if let Some(pack) = self.pack_for(lat, lon)? {
-            return pack.get_elevation_floor(lat, lon);
+        if let Some((t, lat_frac, lon_frac)) = self.pack_tile(lat, lon)? {
+            return t.nearest(lat_frac, lon_frac, true);
         }
         self.with_tile_for_coords(lat, lon, |tile| {
             let v = tile.get_elevation_floor(lat, lon)?;
@@ -425,8 +456,8 @@ impl SrtmService {
     /// }
     /// ```
     pub fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> {
-        if let Some(pack) = self.pack_for(lat, lon)? {
-            return pack.get_elevation_interpolated(lat, lon);
+        if let Some((t, lat_frac, lon_frac)) = self.pack_tile(lat, lon)? {
+            return t.interpolated(lat_frac, lon_frac);
         }
         self.with_tile_for_coords(lat, lon, |tile| tile.get_elevation_interpolated(lat, lon))
     }
@@ -533,17 +564,49 @@ impl SrtmService {
             .collect()
     }
 
-    /// The pack holding the tile for these coordinates, if any.
-    #[inline]
-    fn pack_for(&self, lat: f64, lon: f64) -> Result<Option<&Pack>> {
-        if self.packs.is_empty() {
+    /// The pack tile for these coordinates and the position
+    /// inside it, or `None` if no pack holds the tile.
+    #[inline(always)]
+    fn pack_tile(&self, lat: f64, lon: f64) -> Result<Option<(&crate::pack::TileInfo, f64, f64)>> {
+        let Some(table) = self.pack_table.as_ref() else {
             return Ok(None);
-        }
+        };
         if !(-60.0..=60.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return Err(SrtmError::OutOfBounds { lat, lon });
         }
-        let (tlat, tlon) = (lat.floor() as i32, lon.floor() as i32);
-        Ok(self.packs.iter().find(|p| p.contains_tile(tlat, tlon)))
+        let (tlat, tlon) = (floor_i32(lat), floor_i32(lon));
+        // In range: the bounds check above keeps tlat in -60..=60 and tlon in -180..=180.
+        let slot = &table.slots[(tlat + 60) as usize * FAST_COLS + (tlon + 180) as usize];
+        let mut p = slot.load(Ordering::Acquire);
+        if p.is_null() {
+            p = self.resolve_pack_tile(slot, tlat, tlon)?;
+        }
+        if p == NO_PACK {
+            return Ok(None);
+        }
+        // SAFETY: a non-sentinel pointer refers to a tile owned by one of
+        // `self.packs`, which live, unmoved, as long as `self`.
+        let t = unsafe { &*p };
+        Ok(Some((t, lat - f64::from(tlat), lon - f64::from(tlon))))
+    }
+
+    /// Slow path of [`Self::pack_tile`]: find and validate the tile once.
+    #[cold]
+    fn resolve_pack_tile(
+        &self,
+        slot: &std::sync::atomic::AtomicPtr<crate::pack::TileInfo>,
+        tlat: i32,
+        tlon: i32,
+    ) -> Result<*mut crate::pack::TileInfo> {
+        for pack in &self.packs {
+            if pack.contains_tile(tlat, tlon) {
+                let t = pack.tile(tlat, tlon)? as *const crate::pack::TileInfo as *mut _;
+                slot.store(t, Ordering::Release);
+                return Ok(t);
+            }
+        }
+        slot.store(NO_PACK, Ordering::Release);
+        Ok(NO_PACK)
     }
 
     /// Compressed packs in use, in lookup order.
@@ -650,7 +713,7 @@ impl SrtmService {
         if !(-60.0..=60.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return Err(SrtmError::OutOfBounds { lat, lon });
         }
-        let key = (lat.floor() as i32, lon.floor() as i32);
+        let key = (floor_i32(lat), floor_i32(lon));
 
         if let Some(slot) = self.fast_tiles.slot(key) {
             let guard = slot.load();
@@ -1199,6 +1262,7 @@ impl SrtmServiceBuilder {
             fast_tiles,
             hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
+            pack_table: pack_table_for(&packs),
             packs,
             pack_errors,
             downloader,
@@ -1216,6 +1280,7 @@ impl SrtmServiceBuilder {
             fast_tiles,
             hit_count: ShardedCounter::new(),
             miss_count: AtomicU64::new(0),
+            pack_table: pack_table_for(&packs),
             packs,
             pack_errors,
         }

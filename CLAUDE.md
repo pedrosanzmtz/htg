@@ -368,6 +368,7 @@ fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> 
 - Key: filename (String)
 - Value: `Arc<SrtmTile>` (shared ownership for concurrent access)
 - Eviction: LRU (least recently used)
+- Packs: a service-level dense table of `AtomicPtr<TileInfo>` (one per 1° cell, write-once) replaces the pack scan; decoded chunks are single-allocation refcounted buffers (`Samples`) in `ArcSwap` slots; `fastmath.rs` has exact integer floor/round used on all query paths.
 - Warm fast path: a dense `FastTiles` table (one `arc_swap::ArcSwapOption` slot per 1° tile) mirrors moka's contents, so warm queries do one atomic load with no moka lookup and no `Arc` refcount traffic. moka's eviction listener clears slots; 1 in 64 fast hits touches moka to keep its eviction policy informed. Hit counts use a sharded counter.
 
 ## Testing

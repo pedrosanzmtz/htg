@@ -324,12 +324,31 @@ fn service_serves_pack_only_data_dir() {
     drop(tmp);
 
     let mut rng = Rng(5);
-    let coords: Vec<(f64, f64)> = (0..2000)
+    let mut coords: Vec<(f64, f64)> = (0..2000)
         .map(|i| {
             let ((lat, lon), _) = &tiles[i % 2];
             (*lat as f64 + rng.unit(), *lon as f64 + rng.unit())
         })
         .collect();
+    // Samples on and between chunk edges, and the tile edges, where
+    // interpolation switches between one chunk lookup and four.
+    let samples = service.packs()[0].samples();
+    let m = (samples - 1) as f64;
+    let chunk = service.packs()[0].chunk_size();
+    let edges = [0, 1, chunk - 1, chunk, chunk + 1, samples - 2, samples - 1];
+    for &((lat, lon), _) in &tiles {
+        for &r in &edges {
+            for &c in &edges {
+                for d in [0.0, 0.25, 0.5] {
+                    let la = lat as f64 + 1.0 - (r as f64 + d) / m;
+                    let lo = lon as f64 + (c as f64 + d) / m;
+                    if la >= lat as f64 && lo < (lon + 1) as f64 {
+                        coords.push((la, lo));
+                    }
+                }
+            }
+        }
+    }
     for &(lat, lon) in &coords {
         assert_eq!(
             service.get_elevation(lat, lon).unwrap(),

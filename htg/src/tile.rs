@@ -156,7 +156,7 @@ impl SrtmTile {
     ///
     /// Returns an error if the coordinates are outside the tile bounds.
     pub fn get_elevation(&self, lat: f64, lon: f64) -> Result<i16> {
-        self.get_elevation_inner(lat, lon, f64::round)
+        self.nearest_int(lat, lon, false)
     }
 
     /// Get the elevation at the specified coordinates using floor-based rounding.
@@ -179,26 +179,31 @@ impl SrtmTile {
     ///
     /// Returns an error if the coordinates are outside the tile bounds.
     pub fn get_elevation_floor(&self, lat: f64, lon: f64) -> Result<i16> {
-        self.get_elevation_inner(lat, lon, f64::floor)
+        self.nearest_int(lat, lon, true)
     }
 
-    /// Internal elevation lookup with configurable rounding function.
-    fn get_elevation_inner(&self, lat: f64, lon: f64, rounding_fn: fn(f64) -> f64) -> Result<i16> {
-        // Calculate fractional position within tile
-        let lat_frac = lat - lat.floor();
-        let lon_frac = lon - lon.floor();
-
-        // Validate bounds (should be 0.0 to 1.0)
+    /// Nearest or floor lookup using exact integer rounding (no libm calls).
+    #[inline(always)]
+    fn nearest_int(&self, lat: f64, lon: f64, floor: bool) -> Result<i16> {
+        use crate::fastmath::{floor_i32, floor_pos, round_pos};
+        // Coordinates outside i32 range (or NaN) take the libm path.
+        let (lat_frac, lon_frac) = if lat.abs() < 1e9 && lon.abs() < 1e9 {
+            (
+                lat - f64::from(floor_i32(lat)),
+                lon - f64::from(floor_i32(lon)),
+            )
+        } else {
+            (lat - lat.floor(), lon - lon.floor())
+        };
         if !(0.0..=1.0).contains(&lat_frac) || !(0.0..=1.0).contains(&lon_frac) {
             return Err(SrtmError::OutOfBounds { lat, lon });
         }
-
-        // Convert to row/col indices
-        // IMPORTANT: Rows are inverted - row 0 is the north edge (top of file)
-        // The file stores data from north to south, left to right
-        let row = rounding_fn((1.0 - lat_frac) * (self.samples - 1) as f64) as usize;
-        let col = rounding_fn(lon_frac * (self.samples - 1) as f64) as usize;
-
+        let m = (self.samples - 1) as f64;
+        let (row, col) = if floor {
+            (floor_pos((1.0 - lat_frac) * m), floor_pos(lon_frac * m))
+        } else {
+            (round_pos((1.0 - lat_frac) * m), round_pos(lon_frac * m))
+        };
         Ok(self.get_elevation_at(row, col))
     }
 
@@ -238,8 +243,14 @@ impl SrtmTile {
     /// ```
     pub fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> Result<Option<f64>> {
         // Calculate fractional position within tile
-        let lat_frac = lat - lat.floor();
-        let lon_frac = lon - lon.floor();
+        let (lat_frac, lon_frac) = if lat.abs() < 1e9 && lon.abs() < 1e9 {
+            (
+                lat - f64::from(crate::fastmath::floor_i32(lat)),
+                lon - f64::from(crate::fastmath::floor_i32(lon)),
+            )
+        } else {
+            (lat - lat.floor(), lon - lon.floor())
+        };
 
         // Validate bounds (should be 0.0 to 1.0)
         if !(0.0..=1.0).contains(&lat_frac) || !(0.0..=1.0).contains(&lon_frac) {
@@ -252,8 +263,8 @@ impl SrtmTile {
         let col_pos = lon_frac * (self.samples - 1) as f64;
 
         // Get integer indices for the 4 surrounding points
-        let row0 = row_pos.floor() as usize;
-        let col0 = col_pos.floor() as usize;
+        let row0 = crate::fastmath::floor_pos(row_pos);
+        let col0 = crate::fastmath::floor_pos(col_pos);
         let row1 = (row0 + 1).min(self.samples - 1);
         let col1 = (col0 + 1).min(self.samples - 1);
 
