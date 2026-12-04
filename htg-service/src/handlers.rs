@@ -256,7 +256,26 @@ pub async fn post_elevation(
 ) -> impl IntoResponse {
     tracing::debug!(?geometry, "GeoJSON elevation query");
 
-    match htg::geojson::add_elevations_to_geometry(&state.srtm_service, geometry) {
+    // Large geometries can decode many pack chunks or open many tiles:
+    // run them on the blocking pool, not on an async worker.
+    let result = tokio::task::spawn_blocking(move || {
+        htg::geojson::add_elevations_to_geometry(&state.srtm_service, geometry)
+    })
+    .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::error!(error = %e, "GeoJSON elevation task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "internal error".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    match result {
         Ok(result) => {
             tracing::info!("GeoJSON elevation query successful");
             (StatusCode::OK, Json(result)).into_response()

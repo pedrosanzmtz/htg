@@ -38,7 +38,7 @@ mod read;
 mod rice;
 mod write;
 
-pub(crate) use read::TileInfo;
+pub(crate) use read::{decode_parallel, ChunkRef, TileInfo};
 pub use read::{ChunkCache, Pack, PackStats, PackTileInfo, DEFAULT_CHUNK_CACHE_BYTES};
 pub use write::{encode_tile, EncodedTile, PackWriter, DEFAULT_CHUNK_LOG2};
 

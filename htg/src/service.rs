@@ -36,7 +36,7 @@ use crate::counter::ShardedCounter;
 use crate::error::{Result, SrtmError};
 use crate::fastmath::floor_i32;
 use crate::filename::{coords_to_filename, filename_to_lat_lon};
-use crate::pack::{ChunkCache, Pack, PACK_EXTENSION};
+use crate::pack::{decode_parallel, ChunkCache, ChunkRef, Pack, PACK_EXTENSION};
 use crate::tile::{SrtmTile, VOID_VALUE};
 
 #[cfg(feature = "download")]
@@ -138,6 +138,11 @@ pub struct PreloadStats {
     pub tiles_matched: u64,
     /// Total elapsed time in milliseconds.
     pub elapsed_ms: u64,
+    /// Pack chunks decoded into the chunk cache.
+    pub pack_chunks_loaded: u64,
+    /// True if pack tiles were left out (or only partly loaded) because the
+    /// chunk budget was full. Raise the budget to preload more.
+    pub pack_budget_reached: bool,
 }
 
 /// Number of 1° tile rows covered by the fast path: latitudes -60 to 60 inclusive.
@@ -622,17 +627,68 @@ impl SrtmService {
         })
     }
 
-    /// Batch helper used when packs are loaded: one lookup per point.
+    /// Batch helper used when packs are loaded: decode the chunks each
+    /// window of points needs in parallel ([`Self::prefetch_window`]), then
+    /// read every point.
     fn batch_pointwise<T: Copy>(
         &self,
         coords: &[(f64, f64)],
         default: T,
         f: impl Fn(&Self, f64, f64) -> Result<Option<T>>,
     ) -> Vec<T> {
-        coords
-            .iter()
-            .map(|&(lat, lon)| f(self, lat, lon).ok().flatten().unwrap_or(default))
-            .collect()
+        let mut out = Vec::with_capacity(coords.len());
+        let mut start = 0;
+        while start < coords.len() {
+            let end = start + self.prefetch_window(&coords[start..]);
+            out.extend(
+                coords[start..end]
+                    .iter()
+                    .map(|&(lat, lon)| f(self, lat, lon).ok().flatten().unwrap_or(default)),
+            );
+            start = end;
+        }
+        out
+    }
+
+    /// Decode, in parallel, the pack chunks that the leading points of
+    /// `coords` need and that are not decoded yet. Takes at most 4,096 points
+    /// and at most half the chunk budget's worth of chunks; returns how many
+    /// points it covered (at least one unless `coords` is empty). Points
+    /// outside packs, or out of range, are skipped.
+    pub(crate) fn prefetch_window(&self, coords: &[(f64, f64)]) -> usize {
+        const WINDOW: usize = 4096;
+        /// Fewer missing chunks than this are left to the reads themselves.
+        const MIN_PARALLEL: usize = 8;
+        if self.packs.is_empty() {
+            return coords.len();
+        }
+        let window_bytes = self.chunk_cache.budget_bytes() / 2;
+        let mut missing = Vec::new();
+        let mut bytes = 0usize;
+        let mut end = 0;
+        while end < coords.len() && end < WINDOW {
+            let (lat, lon) = coords[end];
+            if let Ok(Some((t, lat_frac, lon_frac))) = self.pack_tile(lat, lon) {
+                let before = missing.len();
+                t.missing_chunks_at(lat_frac, lon_frac, &mut missing);
+                bytes += missing[before..]
+                    .iter()
+                    .map(|c| c.tile.chunk_bytes(c.chunk as usize))
+                    .sum::<usize>();
+                if bytes > window_bytes && end > 0 {
+                    missing.truncate(before);
+                    break;
+                }
+            }
+            end += 1;
+        }
+        let key = |c: &ChunkRef<'_>| (std::ptr::from_ref(c.tile) as usize, c.chunk);
+        missing.sort_unstable_by_key(key);
+        missing.dedup_by_key(|c| key(c));
+        if missing.len() >= MIN_PARALLEL {
+            decode_parallel(&missing);
+        }
+        end
     }
 
     /// The pack tile for these coordinates and the position
@@ -1049,6 +1105,7 @@ impl SrtmService {
         let mut stats = PreloadStats::default();
 
         let filenames = self.scan_tile_files();
+        let mut pack_tiles: Vec<(&crate::pack::TileInfo, Vec<u32>)> = Vec::new();
 
         for filename in &filenames {
             // Parse coordinates from filename to get tile key
@@ -1066,12 +1123,33 @@ impl SrtmService {
 
             stats.tiles_matched += 1;
 
-            // Tiles in a pack: decode their chunks into the pack's cache.
+            // Tiles in a pack: queue the chunks inside the bounds; they are
+            // decoded in parallel below, up to the chunk budget.
             if let Some(pack) = self.packs.iter().find(|p| p.contains_tile(key.0, key.1)) {
-                match pack.preload_tile(key.0, key.1) {
-                    Ok(()) => stats.tiles_loaded += 1,
-                    Err(_) => stats.tiles_failed += 1,
-                }
+                let Ok(tile) = pack.tile(key.0, key.1) else {
+                    stats.tiles_failed += 1;
+                    continue;
+                };
+                let chunks = match bounds {
+                    None => (0..tile.chunk_count() as u32).collect(),
+                    Some(boxes) => {
+                        let mut v: Vec<u32> = boxes
+                            .iter()
+                            .filter(|b| b.overlaps_tile(key.0, key.1))
+                            .flat_map(|b| {
+                                let (la, lo) = (f64::from(key.0), f64::from(key.1));
+                                tile.chunks_in(
+                                    ((b.min_lat - la).max(0.0), (b.max_lat - la).min(1.0)),
+                                    ((b.min_lon - lo).max(0.0), (b.max_lon - lo).min(1.0)),
+                                )
+                            })
+                            .collect();
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    }
+                };
+                pack_tiles.push((tile, chunks));
                 continue;
             }
 
@@ -1088,8 +1166,56 @@ impl SrtmService {
             }
         }
 
+        self.preload_pack_chunks(&pack_tiles, &mut stats);
         stats.elapsed_ms = start.elapsed().as_millis() as u64;
         stats
+    }
+
+    /// Decode the queued pack chunks in parallel, tile by tile, until the
+    /// chunk budget is full.
+    fn preload_pack_chunks(
+        &self,
+        tiles: &[(&crate::pack::TileInfo, Vec<u32>)],
+        stats: &mut PreloadStats,
+    ) {
+        let mut room = self
+            .chunk_cache
+            .budget_bytes()
+            .saturating_sub(self.chunk_cache.cached_bytes());
+        let mut work: Vec<ChunkRef<'_>> = Vec::new();
+        // Which tile each queued chunk belongs to, and how many tiles were
+        // queued in full.
+        let mut owner = Vec::new();
+        let mut complete = vec![false; tiles.len()];
+        'tiles: for (i, (tile, chunks)) in tiles.iter().enumerate() {
+            for &ci in chunks {
+                if tile.is_present(ci as usize) {
+                    continue;
+                }
+                let bytes = tile.chunk_bytes(ci as usize);
+                if bytes > room {
+                    stats.pack_budget_reached = true;
+                    break 'tiles;
+                }
+                room -= bytes;
+                work.push(ChunkRef { tile, chunk: ci });
+                owner.push(i);
+            }
+            complete[i] = true;
+        }
+        let failed = decode_parallel(&work);
+        let mut tile_failed = vec![false; tiles.len()];
+        for &f in &failed {
+            tile_failed[owner[f]] = true;
+        }
+        stats.pack_chunks_loaded += (work.len() - failed.len()) as u64;
+        for i in 0..tiles.len() {
+            if tile_failed[i] {
+                stats.tiles_failed += 1;
+            } else if complete[i] {
+                stats.tiles_loaded += 1;
+            }
+        }
     }
 }
 

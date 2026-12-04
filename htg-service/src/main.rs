@@ -151,8 +151,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tiles_failed = stats.tiles_failed,
             tiles_matched = stats.tiles_matched,
             elapsed_ms = stats.elapsed_ms,
+            pack_chunks_loaded = stats.pack_chunks_loaded,
             "Preload complete"
         );
+        if stats.pack_budget_reached {
+            tracing::warn!(
+                "Preload stopped at the chunk cache budget; raise HTG_CHUNK_CACHE_MB to preload more"
+            );
+        }
     }
 
     let state = Arc::new(AppState { srtm_service });

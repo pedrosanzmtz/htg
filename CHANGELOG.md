@@ -40,6 +40,13 @@ Releases before 0.5.0 are listed on the
   chunk budget is too small (27 → 7.6 µs). Warm speed is unchanged. Existing
   packs keep working; `--chunk 64` gives the old layout and `--chunk 16` a
   further 3x on first queries for about 8% more size.
+- **Parallel decoding for batches and preload** (#98): batch queries (and
+  GeoJSON position lists) decode the pack chunks each window of points needs
+  on all cores before reading them; preload decodes only the chunks inside
+  its bounding boxes, in parallel, and stops at the chunk budget
+  (`PreloadStats.pack_chunks_loaded`, `pack_budget_reached`). htg-service runs
+  POST `/elevation` on the blocking pool. Alps, 4 cores: preload
+  1.33 s → 0.49 s; 200,000 random points cold 5.1 → 2.3 µs per point.
 - **Faster chunk decoding** (#99): a Rice decoder that refills its bit
   buffer only when needed and an LS6 inverse that rebuilds two rows at once,
   decoding straight into the chunk buffer. First queries and cache misses

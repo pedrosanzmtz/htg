@@ -1074,3 +1074,119 @@ impl TileInfo {
         Ok(Some(v0 + (v1 - v0) * row_weight))
     }
 }
+
+// ---------------------------------------------------------------------------
+// parallel decoding for batch queries and preload
+// ---------------------------------------------------------------------------
+
+/// A chunk to decode: its tile and index.
+#[derive(Clone, Copy)]
+pub(crate) struct ChunkRef<'a> {
+    pub(crate) tile: &'a TileInfo,
+    pub(crate) chunk: u32,
+}
+
+impl TileInfo {
+    /// Bytes a decoded chunk of this tile takes in the cache.
+    pub(crate) fn chunk_bytes(&self, ci: usize) -> usize {
+        let c = 1usize << self.log2;
+        let rows = c.min(usize::from(self.th.samples) - (ci / self.ncx) * c);
+        c * rows * 2 + Samples::HEADER_BYTES
+    }
+
+    /// Number of chunks of the tile.
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.nchunks
+    }
+
+    /// True if chunk `ci` is decoded.
+    pub(crate) fn is_present(&self, ci: usize) -> bool {
+        self.present(ci)
+    }
+
+    /// The chunk holding full-grid sample (`row`, `col`).
+    #[inline]
+    fn chunk_of(&self, row: usize, col: usize) -> usize {
+        let scol = usize::from(self.colmap[col.min(self.nm1)]);
+        (row.min(self.nm1) >> self.log2) * self.ncx + (scol >> self.log2)
+    }
+
+    /// Push the chunks a nearest, floor or bilinear query at this position
+    /// can read and that are not decoded yet (possibly with duplicates).
+    pub(crate) fn missing_chunks_at<'a>(
+        &'a self,
+        lat_frac: f64,
+        lon_frac: f64,
+        out: &mut Vec<ChunkRef<'a>>,
+    ) {
+        let row0 = floor_pos((1.0 - lat_frac) * self.m).min(self.nm1);
+        let col0 = floor_pos(lon_frac * self.m).min(self.nm1);
+        let (row1, col1) = ((row0 + 1).min(self.nm1), (col0 + 1).min(self.nm1));
+        let mut last = usize::MAX;
+        for (r, c) in [(row0, col0), (row0, col1), (row1, col0), (row1, col1)] {
+            let ci = self.chunk_of(r, c);
+            if ci != last && !self.present(ci) {
+                out.push(ChunkRef {
+                    tile: self,
+                    chunk: ci as u32,
+                });
+            }
+            last = ci;
+        }
+    }
+
+    /// Chunks covering the part of the tile inside the given fractions of
+    /// the tile (`0..=1`, south to north and west to east).
+    pub(crate) fn chunks_in(&self, lat: (f64, f64), lon: (f64, f64)) -> Vec<u32> {
+        let m = self.m;
+        let row_lo = floor_pos(((1.0 - lat.1) * m).clamp(0.0, m));
+        let row_hi = ((1.0 - lat.0) * m).clamp(0.0, m).ceil() as usize;
+        let col_lo = floor_pos((lon.0 * m).clamp(0.0, m));
+        let col_hi = ((lon.1 * m).clamp(0.0, m).ceil() as usize).min(self.nm1);
+        let (s_lo, s_hi) = (
+            usize::from(self.colmap[col_lo]) >> self.log2,
+            usize::from(self.colmap[col_hi]) >> self.log2,
+        );
+        let (y_lo, y_hi) = (row_lo >> self.log2, row_hi.min(self.nm1) >> self.log2);
+        let mut out = Vec::with_capacity((y_hi - y_lo + 1) * (s_hi - s_lo + 1));
+        for cy in y_lo..=y_hi {
+            for cx in s_lo..=s_hi {
+                out.push((cy * self.ncx + cx) as u32);
+            }
+        }
+        out
+    }
+}
+
+/// Decode every chunk in `chunks` that is not decoded yet, on up to
+/// `available_parallelism` threads. Returns the indices into `chunks` of
+/// those that failed to decode.
+pub(crate) fn decode_parallel(chunks: &[ChunkRef<'_>]) -> Vec<usize> {
+    let run = |i: usize| -> bool {
+        let ChunkRef { tile, chunk } = chunks[i];
+        let ci = chunk as usize;
+        tile.present(ci) || tile.pack().fill(tile, ci).is_ok()
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(chunks.len() / 4);
+    if threads <= 1 {
+        return (0..chunks.len()).filter(|&i| !run(i)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= chunks.len() {
+                    break;
+                }
+                if !run(i) {
+                    failed.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+                }
+            });
+        }
+    });
+    failed.into_inner().unwrap_or_else(|e| e.into_inner())
+}

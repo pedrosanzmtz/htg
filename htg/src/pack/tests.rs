@@ -508,3 +508,114 @@ fn service_sizes_budget_and_reports_pack_stats() {
         0
     );
 }
+
+/// A service over the fixture pack with the given chunk budget, and one
+/// over the same tiles as `.hgt` files.
+fn pack_and_hgt_services(
+    budget: usize,
+) -> (
+    TempDir,
+    TempDir,
+    crate::SrtmService,
+    crate::SrtmService,
+    Tiles,
+) {
+    let (tmp, path, tiles) = fixture();
+    let hgt_dir = TempDir::new().unwrap();
+    for ((lat, lon), data) in &tiles {
+        write_hgt(hgt_dir.path(), *lat, *lon, data);
+    }
+    let pack_dir = TempDir::new().unwrap();
+    std::fs::copy(&path, pack_dir.path().join("region.htgpack")).unwrap();
+    drop(tmp);
+    let packed = crate::SrtmServiceBuilder::new(pack_dir.path())
+        .chunk_cache_bytes(budget)
+        .build();
+    #[cfg(feature = "download")]
+    let packed = packed.unwrap();
+    let hgt = crate::SrtmService::new(hgt_dir.path(), 10);
+    (hgt_dir, pack_dir, packed, hgt, tiles)
+}
+
+#[test]
+fn batches_match_hgt_with_parallel_decode() {
+    // Small budget: windows are cut by bytes, chunks are evicted between
+    // windows, and some reads decode on their own.
+    for budget in [48 * 1024, 64 << 20] {
+        let (_h, _p, packed, hgt, tiles) = pack_and_hgt_services(budget);
+        let mut rng = Rng(77);
+        let mut coords: Vec<(f64, f64)> = (0..20_000)
+            .map(|i| {
+                let ((lat, lon), _) = &tiles[i % 2];
+                (*lat as f64 + rng.unit(), *lon as f64 + rng.unit())
+            })
+            .collect();
+        coords.push((75.0, 0.0)); // out of range
+        coords.push((10.5, 10.5)); // no tile
+        assert_eq!(
+            packed.get_elevations_batch(&coords, -1),
+            hgt.get_elevations_batch(&coords, -1)
+        );
+        assert_eq!(
+            packed.get_elevations_batch_floor(&coords, -1),
+            hgt.get_elevations_batch_floor(&coords, -1)
+        );
+        let a = packed.get_elevations_batch_interpolated(&coords, -1.0);
+        let b = hgt.get_elevations_batch_interpolated(&coords, -1.0);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let s = packed.cache_stats();
+        assert!(s.pack_cached_bytes <= s.pack_budget_bytes, "{s:?}");
+    }
+}
+
+#[cfg(feature = "geojson")]
+#[test]
+fn geojson_on_pack_matches_hgt() {
+    let (_h, _p, packed, hgt, tiles) = pack_and_hgt_services(64 << 20);
+    let ((lat, lon), _) = tiles[0];
+    let line: Vec<Vec<f64>> = (0..3000)
+        .map(|i| {
+            let f = i as f64 / 3000.0;
+            vec![lon as f64 + f, lat as f64 + 1.0 - f]
+        })
+        .collect();
+    let g = geojson::Geometry::new_line_string(line);
+    let a = crate::geojson::add_elevations_to_geometry(&packed, g.clone()).unwrap();
+    let b = crate::geojson::add_elevations_to_geometry(&hgt, g).unwrap();
+    assert_eq!(a, b);
+    assert!(packed.cache_stats().pack_chunk_misses > 0);
+}
+
+#[test]
+fn preload_is_chunk_granular_and_respects_budget() {
+    let (_h, _p, packed, _hgt, tiles) = pack_and_hgt_services(64 << 20);
+    let ((lat, lon), _) = tiles[0];
+    let total = packed.packs()[0].tile_info(lat, lon).unwrap().chunks as u64;
+    let (la, lo) = (lat as f64, lon as f64);
+    let bbox = crate::BoundingBox::new(la + 0.4, lo + 0.4, la + 0.6, lo + 0.6);
+    let stats = packed.preload(Some(&[bbox]));
+    assert_eq!(stats.tiles_loaded, 1, "{stats:?}");
+    assert!(!stats.pack_budget_reached);
+    assert!(
+        stats.pack_chunks_loaded > 0 && stats.pack_chunks_loaded < total / 4,
+        "{} of {total}",
+        stats.pack_chunks_loaded
+    );
+    // Everything inside the box is now decoded.
+    let misses = packed.cache_stats().pack_chunk_misses;
+    let mut rng = Rng(3);
+    for _ in 0..2000 {
+        let (a, b) = (la + 0.4 + 0.2 * rng.unit(), lo + 0.4 + 0.2 * rng.unit());
+        packed.get_elevation_interpolated(a, b).unwrap();
+    }
+    assert_eq!(packed.cache_stats().pack_chunk_misses, misses);
+
+    // A budget smaller than the region: preload stops and says so.
+    let (_h, _p, small, _hgt, _) = pack_and_hgt_services(256 * 1024);
+    let stats = small.preload(None);
+    assert!(stats.pack_budget_reached, "{stats:?}");
+    assert!(stats.pack_chunks_loaded > 0);
+    assert!(stats.tiles_loaded < 2);
+    let s = small.cache_stats();
+    assert!(s.pack_cached_bytes <= s.pack_budget_bytes);
+}
