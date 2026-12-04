@@ -55,6 +55,12 @@ class PreloadStats:
     elapsed_ms: int
     """Total elapsed time in milliseconds."""
 
+    pack_chunks_loaded: int
+    """Pack chunks decoded into the chunk cache."""
+
+    pack_budget_reached: bool
+    """True if pack tiles were left out because the chunk budget was full."""
+
 class SrtmService:
     """SRTM elevation service with LRU caching.
 

@@ -87,18 +87,27 @@ struct PreloadStats {
     /// Total elapsed time in milliseconds.
     #[pyo3(get)]
     elapsed_ms: u64,
+    /// Pack chunks decoded into the chunk cache.
+    #[pyo3(get)]
+    pack_chunks_loaded: u64,
+    /// True if pack tiles were left out because the chunk budget was full.
+    #[pyo3(get)]
+    pack_budget_reached: bool,
 }
 
 #[pymethods]
 impl PreloadStats {
     fn __repr__(&self) -> String {
         format!(
-            "PreloadStats(loaded={}, cached={}, failed={}, matched={}, elapsed={}ms)",
+            "PreloadStats(loaded={}, cached={}, failed={}, matched={}, elapsed={}ms, \
+             pack_chunks={}, budget_reached={})",
             self.tiles_loaded,
             self.tiles_already_cached,
             self.tiles_failed,
             self.tiles_matched,
-            self.elapsed_ms
+            self.elapsed_ms,
+            self.pack_chunks_loaded,
+            self.pack_budget_reached
         )
     }
 }
@@ -338,6 +347,8 @@ impl SrtmService {
                 tiles_failed: stats.tiles_failed,
                 tiles_matched: stats.tiles_matched,
                 elapsed_ms: stats.elapsed_ms,
+                pack_chunks_loaded: stats.pack_chunks_loaded,
+                pack_budget_reached: stats.pack_budget_reached,
             })
         } else {
             let inner = Arc::clone(&self.inner);

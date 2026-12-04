@@ -293,6 +293,11 @@ let hawaii = BoundingBox::new(19.0, -161.0, 22.0, -154.0);
 let stats = service.preload(Some(&[conus, hawaii]));
 ```
 
+With `.htgpack` files, preload decodes only the chunks inside the bounding
+boxes, on all cores, and stops when the chunk cache budget is full
+(`stats.pack_budget_reached`). Batch queries likewise decode the chunks a
+batch needs in parallel before reading the points.
+
 ### From Environment Variables
 
 ```rust

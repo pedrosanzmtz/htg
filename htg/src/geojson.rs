@@ -167,8 +167,27 @@ fn elevate(service: &SrtmService, position: &Position) -> Result<Position> {
 }
 
 /// Add elevation to a list of GeoJSON positions.
+///
+/// With packs loaded, the chunks each window of positions needs are decoded
+/// in parallel first; the lookups and their errors are as for single points.
 fn elevate_all(service: &SrtmService, positions: &[Position]) -> Result<Vec<Position>> {
-    positions.iter().map(|p| elevate(service, p)).collect()
+    let coords: Vec<(f64, f64)> = positions
+        .iter()
+        .map(|p| match p.as_slice() {
+            [lon, lat, ..] => (*lat, *lon),
+            _ => (f64::NAN, f64::NAN),
+        })
+        .collect();
+    let mut out = Vec::with_capacity(positions.len());
+    let mut start = 0;
+    while start < positions.len() {
+        let end = start + service.prefetch_window(&coords[start..]).max(1);
+        for p in &positions[start..end] {
+            out.push(elevate(service, p)?);
+        }
+        start = end;
+    }
+    Ok(out)
 }
 
 /// Add elevations to a list of GeoJSON coordinates.
