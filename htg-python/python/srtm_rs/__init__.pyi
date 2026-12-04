@@ -2,6 +2,9 @@
 
 from typing import List, Optional, Tuple
 
+import numpy as np
+import numpy.typing as npt
+
 __version__: str
 VOID_VALUE: int
 
@@ -142,6 +145,54 @@ class SrtmService:
 
         Returns:
             List of interpolated elevation values in meters.
+        """
+        ...
+
+    def get_elevations_batch_np(
+        self,
+        lats: npt.ArrayLike,
+        lons: npt.ArrayLike,
+        default: int = 0,
+        rounding: str = "nearest",
+    ) -> npt.NDArray[np.int16]:
+        """Get elevations for NumPy arrays of latitudes and longitudes.
+
+        Much faster than `get_elevations_batch` for large inputs: no Python
+        tuples are built or read, and the GIL is released while querying.
+        Requires numpy.
+
+        Args:
+            lats: 1-D array of latitudes (anything `numpy.asarray` accepts;
+                float64 arrays are used without a copy).
+            lons: 1-D array of longitudes, same length as `lats`.
+            default: Value for void/missing data or out-of-range points.
+            rounding: "nearest" (default) or "floor", as in `get_elevation`.
+
+        Returns:
+            numpy.ndarray of int16 elevations in meters.
+
+        Raises:
+            ValueError: If the arrays differ in length, are not 1-D, or
+                rounding is invalid.
+        """
+        ...
+
+    def get_elevations_batch_interpolated_np(
+        self, lats: npt.ArrayLike, lons: npt.ArrayLike, default: float = 0.0
+    ) -> npt.NDArray[np.float64]:
+        """Get interpolated elevations for NumPy arrays of latitudes and longitudes.
+
+        Args:
+            lats: 1-D array of latitudes.
+            lons: 1-D array of longitudes, same length as `lats`.
+            default: Value for void/missing data or out-of-range points
+                (pass `numpy.nan` to mark them).
+
+        Returns:
+            numpy.ndarray of float64 elevations in meters.
+
+        Raises:
+            ValueError: If the arrays differ in length or are not 1-D.
         """
         ...
 

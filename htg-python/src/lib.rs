@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -186,31 +187,16 @@ impl SrtmService {
     /// Raises:
     ///     ValueError: If coordinates are out of bounds or rounding is invalid.
     #[pyo3(signature = (lat, lon, rounding="nearest"))]
-    fn get_elevation(
-        &self,
-        py: Python<'_>,
-        lat: f64,
-        lon: f64,
-        rounding: &str,
-    ) -> PyResult<Option<i16>> {
-        let use_floor = match rounding {
-            "nearest" => false,
-            "floor" => true,
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid rounding mode '{}'. Use 'nearest' or 'floor'.",
-                    rounding
-                )))
-            }
+    fn get_elevation(&self, lat: f64, lon: f64, rounding: &str) -> PyResult<Option<i16>> {
+        let use_floor = parse_rounding(rounding)?;
+        // No GIL release: a warm lookup takes far less time than releasing
+        // and re-acquiring it. The first query of a tile holds the GIL while
+        // the tile is opened.
+        let result = if use_floor {
+            self.inner.get_elevation_floor(lat, lon)
+        } else {
+            self.inner.get_elevation(lat, lon)
         };
-        let inner = Arc::clone(&self.inner);
-        let result = py.detach(move || {
-            if use_floor {
-                inner.get_elevation_floor(lat, lon)
-            } else {
-                inner.get_elevation(lat, lon)
-            }
-        });
         result.map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
@@ -236,16 +222,7 @@ impl SrtmService {
         default: i16,
         rounding: &str,
     ) -> PyResult<Vec<i16>> {
-        let use_floor = match rounding {
-            "nearest" => false,
-            "floor" => true,
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid rounding mode '{}'. Use 'nearest' or 'floor'.",
-                    rounding
-                )))
-            }
-        };
+        let use_floor = parse_rounding(rounding)?;
         let inner = Arc::clone(&self.inner);
         Ok(py.detach(move || {
             if use_floor {
@@ -277,6 +254,72 @@ impl SrtmService {
         py.detach(move || inner.get_elevations_batch_interpolated(&coords, default))
     }
 
+    /// Get elevations for NumPy arrays of latitudes and longitudes.
+    ///
+    /// Much faster than `get_elevations_batch` for large inputs: no Python
+    /// tuples are built or read, and the GIL is released while querying.
+    ///
+    /// Args:
+    ///     lats: 1-D array of latitudes (anything `numpy.asarray` accepts;
+    ///         float64 arrays are used without a copy).
+    ///     lons: 1-D array of longitudes, same length as `lats`.
+    ///     default: Value for void/missing data or out-of-range points (default: 0).
+    ///     rounding: "nearest" (default) or "floor", as in `get_elevation`.
+    ///
+    /// Returns:
+    ///     numpy.ndarray of int16 elevations in meters.
+    ///
+    /// Raises:
+    ///     ValueError: If the arrays differ in length, are not 1-D, or rounding is invalid.
+    #[pyo3(signature = (lats, lons, default=0, rounding="nearest"))]
+    fn get_elevations_batch_np<'py>(
+        &self,
+        py: Python<'py>,
+        lats: &Bound<'py, PyAny>,
+        lons: &Bound<'py, PyAny>,
+        default: i16,
+        rounding: &str,
+    ) -> PyResult<Bound<'py, PyArray1<i16>>> {
+        let use_floor = parse_rounding(rounding)?;
+        let coords = coords_from_arrays(py, lats, lons)?;
+        let inner = Arc::clone(&self.inner);
+        let out = py.detach(move || {
+            if use_floor {
+                inner.get_elevations_batch_floor(&coords, default)
+            } else {
+                inner.get_elevations_batch(&coords, default)
+            }
+        });
+        Ok(out.into_pyarray(py))
+    }
+
+    /// Get interpolated elevations for NumPy arrays of latitudes and longitudes.
+    ///
+    /// Args:
+    ///     lats: 1-D array of latitudes.
+    ///     lons: 1-D array of longitudes, same length as `lats`.
+    ///     default: Value for void/missing data or out-of-range points
+    ///         (default: 0.0; pass `numpy.nan` to mark them).
+    ///
+    /// Returns:
+    ///     numpy.ndarray of float64 elevations in meters.
+    ///
+    /// Raises:
+    ///     ValueError: If the arrays differ in length or are not 1-D.
+    #[pyo3(signature = (lats, lons, default=0.0))]
+    fn get_elevations_batch_interpolated_np<'py>(
+        &self,
+        py: Python<'py>,
+        lats: &Bound<'py, PyAny>,
+        lons: &Bound<'py, PyAny>,
+        default: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let coords = coords_from_arrays(py, lats, lons)?;
+        let inner = Arc::clone(&self.inner);
+        let out = py.detach(move || inner.get_elevations_batch_interpolated(&coords, default));
+        Ok(out.into_pyarray(py))
+    }
+
     /// Get elevation at the specified coordinates using bilinear interpolation.
     ///
     /// This provides smoother results with sub-pixel accuracy.
@@ -290,15 +333,11 @@ impl SrtmService {
     ///
     /// Raises:
     ///     ValueError: If coordinates are out of bounds or tile is not found.
-    fn get_elevation_interpolated(
-        &self,
-        py: Python<'_>,
-        lat: f64,
-        lon: f64,
-    ) -> PyResult<Option<f64>> {
-        let inner = Arc::clone(&self.inner);
-        let result = py.detach(move || inner.get_elevation_interpolated(lat, lon));
-        result.map_err(|e| PyValueError::new_err(e.to_string()))
+    fn get_elevation_interpolated(&self, lat: f64, lon: f64) -> PyResult<Option<f64>> {
+        // No GIL release, as in `get_elevation`.
+        self.inner
+            .get_elevation_interpolated(lat, lon)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// Preload tiles into the LRU cache.
@@ -385,6 +424,51 @@ impl SrtmService {
             stats.hit_rate() * 100.0
         )
     }
+}
+
+/// Parse a rounding mode: `true` for "floor".
+fn parse_rounding(rounding: &str) -> PyResult<bool> {
+    match rounding {
+        "nearest" => Ok(false),
+        "floor" => Ok(true),
+        _ => Err(PyValueError::new_err(format!(
+            "Invalid rounding mode '{rounding}'. Use 'nearest' or 'floor'."
+        ))),
+    }
+}
+
+/// A 1-D float64 view of `obj`, converting with `numpy.ascontiguousarray`
+/// if it is not already a float64 array.
+fn f64_array<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<PyReadonlyArray1<'py, f64>> {
+    if let Ok(a) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+        return Ok(a);
+    }
+    let np = py.import("numpy")?;
+    let arr = np.call_method1("ascontiguousarray", (obj, "float64"))?;
+    arr.extract::<PyReadonlyArray1<'py, f64>>()
+        .map_err(|_| PyValueError::new_err(format!("{name} must be a 1-D array of numbers")))
+}
+
+/// Pair up latitude and longitude arrays.
+fn coords_from_arrays<'py>(
+    py: Python<'py>,
+    lats: &Bound<'py, PyAny>,
+    lons: &Bound<'py, PyAny>,
+) -> PyResult<Vec<(f64, f64)>> {
+    let (lats, lons) = (f64_array(py, lats, "lats")?, f64_array(py, lons, "lons")?);
+    let (a, b) = (lats.as_array(), lons.as_array());
+    if a.len() != b.len() {
+        return Err(PyValueError::new_err(format!(
+            "lats and lons differ in length: {} and {}",
+            a.len(),
+            b.len()
+        )));
+    }
+    Ok(a.iter().zip(b.iter()).map(|(&la, &lo)| (la, lo)).collect())
 }
 
 /// Convert latitude/longitude to SRTM filename.

@@ -19,6 +19,33 @@ htg is a high-performance SRTM elevation service built in Rust, designed to solv
 first touch and cold batches, 2.7× faster preload, at a ninth of the disk
 size of `.hgt`. See [v0.6.0](#v060-faster-pack-reads).
 
+## Unreleased: Python NumPy API (#101)
+
+Python (`srtm_rs` built for 3.10 at 0.6.0 and with this change), Alps,
+everything preloaded (1 GB budget), best of 3 passes, median of 3 runs.
+"One area" is random points in a 0.02° square (about 2 km), like a track or
+a small site; "whole region" is random points over all 25 tiles. Program:
+[`benchmarks/python-api/bench.py`](benchmarks/python-api/bench.py); raw runs:
+[`results-numpy-api.csv`](benchmarks/python-api/results-numpy-api.csv).
+
+| ns per point, 32×32 pack | One area, 0.6.0 | One area, now | Whole region, 0.6.0 | Whole region, now |
+|---|---|---|---|---|
+| `get_elevation` in a loop | 216 | **144** | 415 | **374** |
+| `get_elevation_interpolated` in a loop | 211 | **130** | 450 | **402** |
+| `get_elevations_batch` (list of tuples) | 122 | **92** | 287 | **232** |
+| `get_elevations_batch_np` | – | **48** | – | **188** |
+| `get_elevations_batch_interpolated_np` | – | **60** | – | **250** |
+
+From `.hgt` tiles the NumPy call takes 35 ns per point in one area and 152
+ns over the whole region. Over the whole region most of the time is the
+lookup itself (random reads over 25 tiles miss the CPU caches), so the
+NumPy API helps most when points are close together.
+
+Single calls are faster because they no longer release the GIL. Batches are
+faster because a #98 regression is fixed: the parallel-decode check made a
+full extra lookup per point even when nothing needed decoding (Rust, warm:
+batch 241 ns against 182 ns for a loop of single calls; now equal).
+
 ## v0.6.0: Faster Pack Reads
 
 The published crates, 0.5.0 against 0.6.0, running the same program

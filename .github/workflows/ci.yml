@@ -55,6 +55,28 @@ jobs:
       - name: Run tests (download feature)
         run: cargo test --workspace --features download
 
+  python:
+    name: Python tests (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Oldest and newest supported
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and install the wheel
+        run: |
+          pip install maturin numpy pytest
+          maturin build -m htg-python/Cargo.toml -o dist
+          pip install dist/*.whl
+      - name: Run tests
+        run: pytest htg-python/tests -v
+
   build:
     name: Build
     runs-on: ubuntu-latest
