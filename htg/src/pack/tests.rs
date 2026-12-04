@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tempfile::TempDir;
 
@@ -404,4 +405,106 @@ fn pack_takes_priority_over_hgt() {
     let service = crate::SrtmService::new(tmp.path(), 10);
     assert_eq!(service.packs().len(), 1, "discovered in the data dir");
     assert_ne!(service.get_elevation(45.5, 6.5).unwrap(), Some(1234));
+}
+
+#[test]
+fn shared_cache_spans_packs() {
+    let (_tmp, path, tiles) = fixture();
+    let budget = 96 * 1024;
+    let cache = ChunkCache::new(budget);
+    let a = Pack::open_with_shared_cache(&path, cache.clone()).unwrap();
+    let b = Pack::open_with_shared_cache(&path, cache.clone()).unwrap();
+    let mut rng = Rng(9);
+    for _ in 0..4000 {
+        let ((lat, lon), _) = &tiles[0];
+        let (la, lo) = (*lat as f64 + rng.unit(), *lon as f64 + rng.unit());
+        assert_eq!(
+            a.get_elevation(la, lo).unwrap(),
+            b.get_elevation(la, lo).unwrap()
+        );
+    }
+    let (sa, sb) = (a.stats(), b.stats());
+    assert_eq!(sa.budget_bytes, budget as u64);
+    assert!(sa.evictions + sb.evictions > 0, "{sa:?} {sb:?}");
+    assert_eq!(
+        cache.cached_bytes() as u64,
+        sa.cached_bytes + sb.cached_bytes,
+        "per-pack bytes add up to the shared total"
+    );
+    assert!(cache.cached_bytes() <= budget);
+
+    // Dropping a pack takes its chunks out of the shared cache.
+    drop(a);
+    assert_eq!(cache.cached_bytes() as u64, sb.cached_bytes);
+    b.clear_cache();
+    assert_eq!(cache.cached_bytes(), 0);
+
+    // Shrinking the budget evicts at once.
+    for _ in 0..500 {
+        let ((lat, lon), _) = &tiles[1];
+        b.get_elevation(*lat as f64 + rng.unit(), *lon as f64 + rng.unit())
+            .unwrap();
+    }
+    assert!(cache.cached_bytes() > 0);
+    cache.set_budget_bytes(0);
+    assert_eq!(cache.cached_bytes(), 0);
+}
+
+#[test]
+fn decoded_bytes_covers_full_decode() {
+    let (_tmp, path, tiles) = fixture();
+    let pack = Pack::open_with_cache(&path, usize::MAX).unwrap();
+    for ((lat, lon), _) in &tiles {
+        pack.preload_tile(*lat, *lon).unwrap();
+    }
+    assert_eq!(pack.stats().cached_bytes, pack.decoded_bytes());
+}
+
+#[test]
+fn service_sizes_budget_and_reports_pack_stats() {
+    let (_tmp, path, tiles) = fixture();
+    let dir = TempDir::new().unwrap();
+    std::fs::copy(&path, dir.path().join("region.htgpack")).unwrap();
+
+    // Automatic budget: the packs are tiny, so it covers them fully.
+    let service = crate::SrtmService::new(dir.path(), 10);
+    let decoded = service.packs()[0].decoded_bytes();
+    assert_eq!(service.cache_stats().pack_budget_bytes, decoded);
+    let ((lat, lon), _) = &tiles[0];
+    for i in 0..100 {
+        let f = i as f64 / 100.0;
+        service
+            .get_elevation(*lat as f64 + f, *lon as f64 + f)
+            .unwrap();
+    }
+    let stats = service.cache_stats();
+    assert!(
+        stats.pack_chunk_misses > 0 && stats.pack_chunk_hits > 0,
+        "{stats:?}"
+    );
+    assert_eq!(stats.pack_chunk_evictions, 0);
+    assert!(stats.pack_cached_bytes > 0);
+
+    // Explicit budget, shared by every pack.
+    let small = crate::SrtmServiceBuilder::new(dir.path())
+        .pack(&path)
+        .chunk_cache_bytes(1 << 20)
+        .build();
+    #[cfg(feature = "download")]
+    let small = small.unwrap();
+    assert_eq!(small.packs().len(), 2);
+    assert_eq!(small.cache_stats().pack_budget_bytes, 1 << 20);
+    assert!(Arc::ptr_eq(
+        small.packs()[0].chunk_cache(),
+        small.packs()[1].chunk_cache()
+    ));
+
+    // No packs: no budget reported.
+    let empty = TempDir::new().unwrap();
+    assert_eq!(
+        crate::SrtmService::new(empty.path(), 10)
+            .cache_stats()
+            .pack_budget_bytes,
+        0
+    );
 }

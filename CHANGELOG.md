@@ -7,6 +7,22 @@ Releases before 0.5.0 are listed on the
 ## [Unreleased]
 
 ### Changed
+- **One chunk budget for all packs, sized automatically** (#97).
+  `HTG_CHUNK_CACHE_MB` and `SrtmServiceBuilder::chunk_cache_bytes` now set
+  one budget shared by every pack instead of one per pack. The default
+  holds every chunk of the loaded packs, capped at a quarter of available
+  memory (the cgroup limit in a container) and at least 256 MB, instead of
+  64 MB per pack. On the Alps pack from Python, random queries went from
+  26 µs (thrashing in 64 MB) to 0.4 µs.
+- Python: `SrtmService(..., chunk_cache_mb=None)` sets the budget.
+- Pack chunk hits, misses, evictions, cached bytes and the budget are in
+  `CacheStats` (Rust and Python) and `/stats`, which showed nothing for
+  pack traffic before. `htg-service` logs the budget at startup and warns
+  once a minute while the chunk cache is thrashing.
+- New `htg::pack::ChunkCache`, `Pack::open_with_shared_cache`,
+  `Pack::chunk_cache` and `Pack::decoded_bytes`.
+- `CacheStats` has new public fields; code building it with a struct
+  literal needs `..Default::default()`.
 - **Faster warm queries on packs** (#95). Packs are now faster than `.hgt`
   files once warm (Alps, Intel N95, 1 thread): random 314 → 157 ns
   (`.hgt` 204), nearby interpolated 170 → 49 ns (`.hgt` 64). Changes:

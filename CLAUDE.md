@@ -237,7 +237,7 @@ curl "http://localhost:8080/stats"
 | `HTG_DOWNLOAD_GZIP` | Whether downloads are gzipped | false |
 | `HTG_PRELOAD` | Preload tiles at startup: "true"/"all"/"1" for all, or bounding boxes (e.g., "24.0,-125.0,50.0,-66.0") | None |
 | `HTG_PACK` | Extra `.htgpack` files/dirs (path-list separated); packs in `HTG_DATA_DIR` are always loaded | None |
-| `HTG_CHUNK_CACHE_MB` | Decoded-chunk budget per pack | 64 |
+| `HTG_CHUNK_CACHE_MB` | Decoded-chunk budget shared by all packs | all chunks of the packs, capped at 1/4 of available memory (min 256 MB) |
 | `RUST_LOG` | Log level (e.g., "info", "debug", "htg_service=debug") | "info" |
 
 ## Development Phases

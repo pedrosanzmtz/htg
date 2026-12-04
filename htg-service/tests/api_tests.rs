@@ -111,6 +111,9 @@ async fn test_stats_endpoint() {
     let json: Value = response.json();
     assert_eq!(json["cache_hits"], 0);
     assert_eq!(json["cache_misses"], 0);
+    // No packs: pack fields present and zero.
+    assert_eq!(json["pack_chunk_misses"], 0);
+    assert_eq!(json["pack_budget_mb"], 0.0);
 
     // Make a request to populate cache
     server.get("/elevation?lat=35.5&lon=138.5").await;

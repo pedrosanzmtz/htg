@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use memmap2::Mmap;
 
@@ -26,7 +26,7 @@ use crate::fastmath::{floor_i32, floor_pos, round_pos};
 use crate::filename::coords_to_filename;
 use crate::tile::VOID_VALUE;
 
-/// Default budget for decoded chunks, per pack.
+/// Default chunk budget of a pack opened on its own with [`Pack::open`].
 pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -56,6 +56,9 @@ mod samples {
     unsafe impl Sync for Samples {}
 
     impl Samples {
+        /// Bytes taken by a buffer's header, on top of its samples.
+        pub(super) const HEADER_BYTES: usize = DATA_OFFSET;
+
         fn layout(len: usize) -> Layout {
             Layout::from_size_align(DATA_OFFSET + len * 2, 64).expect("chunk layout")
         }
@@ -222,10 +225,98 @@ pub struct PackTileInfo {
 /// (an empty message means the pack has no such tile).
 type TileSlot = std::result::Result<Box<TileInfo>, String>;
 
+/// A byte budget for decoded chunks, shared by every pack opened with it.
+///
+/// Chunks of all its packs are evicted in one CLOCK order, so memory goes to
+/// whichever pack is being queried. [`crate::SrtmService`] uses one for all
+/// its packs.
+pub struct ChunkCache {
+    budget: AtomicUsize,
+    state: Mutex<CacheState>,
+}
+
 #[derive(Default)]
-struct Clock {
-    queue: VecDeque<(u32, u32)>,
+struct CacheState {
+    queue: VecDeque<Entry>,
     used: usize,
+}
+
+/// A decoded chunk in the CLOCK queue.
+struct Entry {
+    pack: *const PackInner,
+    tile: u32,
+    chunk: u32,
+}
+
+// SAFETY: entries are only dereferenced with the cache lock held, and a pack
+// removes its own entries, under the same lock, before it is freed.
+unsafe impl Send for Entry {}
+
+impl ChunkCache {
+    /// A cache holding at most `budget_bytes` of decoded chunks.
+    pub fn new(budget_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            budget: AtomicUsize::new(budget_bytes),
+            state: Mutex::new(CacheState::default()),
+        })
+    }
+
+    /// The budget, in bytes.
+    pub fn budget_bytes(&self) -> usize {
+        self.budget.load(Ordering::Relaxed)
+    }
+
+    /// Change the budget. Shrinking it evicts chunks straight away.
+    pub fn set_budget_bytes(&self, budget_bytes: usize) {
+        self.budget.store(budget_bytes, Ordering::Relaxed);
+        let mut st = self.lock();
+        self.evict_locked(&mut st);
+    }
+
+    /// Bytes held by decoded chunks of all packs using this cache.
+    pub fn cached_bytes(&self) -> usize {
+        self.lock().used
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn evict_locked(&self, st: &mut CacheState) {
+        let budget = self.budget_bytes();
+        while st.used > budget {
+            let Some(e) = st.queue.pop_front() else {
+                break;
+            };
+            // SAFETY: see `Entry`.
+            let pack = unsafe { &*e.pack };
+            let Some(Ok(info)) = pack.tiles[e.tile as usize].get() else {
+                continue;
+            };
+            let slot = &info.slots[e.chunk as usize];
+            let Some(s) = slot.load_full() else {
+                continue;
+            };
+            if info.refbits[e.chunk as usize].swap(0, Ordering::Relaxed) != 0 && st.queue.len() > 1
+            {
+                st.queue.push_back(e);
+                continue;
+            }
+            slot.store(None);
+            st.used -= s.bytes();
+            pack.cached.fetch_sub(s.bytes() as u64, Ordering::Relaxed);
+            pack.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl std::fmt::Debug for ChunkCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkCache")
+            .field("budget_bytes", &self.budget_bytes())
+            .field("cached_bytes", &self.cached_bytes())
+            .finish()
+    }
 }
 
 /// The pack itself. Boxed inside [`Pack`] so tiles can point back to it.
@@ -234,8 +325,9 @@ pub(crate) struct PackInner {
     map: Mmap,
     header: Header,
     tiles: Box<[OnceLock<TileSlot>]>,
-    budget: usize,
-    clock: Mutex<Clock>,
+    cache: Arc<ChunkCache>,
+    /// Bytes of this pack's chunks in the cache.
+    cached: AtomicU64,
     hits: ShardedCounter,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -260,8 +352,13 @@ impl Pack {
         Self::open_with_cache(path, DEFAULT_CHUNK_CACHE_BYTES)
     }
 
-    /// Open a pack, keeping at most `chunk_cache_bytes` of decoded chunks.
+    /// Open a pack with its own cache of at most `chunk_cache_bytes`.
     pub fn open_with_cache<P: AsRef<Path>>(path: P, chunk_cache_bytes: usize) -> Result<Self> {
+        Self::open_with_shared_cache(path, ChunkCache::new(chunk_cache_bytes))
+    }
+
+    /// Open a pack whose decoded chunks count against a shared budget.
+    pub fn open_with_shared_cache<P: AsRef<Path>>(path: P, cache: Arc<ChunkCache>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
         // SAFETY: packs are immutable once written. As with `.hgt` tiles, the
@@ -291,8 +388,8 @@ impl Pack {
                 map,
                 header,
                 tiles: (0..cells).map(|_| OnceLock::new()).collect(),
-                budget: chunk_cache_bytes,
-                clock: Mutex::new(Clock::default()),
+                cache,
+                cached: AtomicU64::new(0),
                 hits: ShardedCounter::new(),
                 misses: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
@@ -380,9 +477,19 @@ impl Pack {
         self.inner.preload_tile(lat, lon)
     }
 
-    /// Drop every decoded chunk.
+    /// Drop every decoded chunk of this pack.
     pub fn clear_cache(&self) {
         self.inner.clear_cache()
+    }
+
+    /// The chunk cache this pack uses, possibly shared with other packs.
+    pub fn chunk_cache(&self) -> &Arc<ChunkCache> {
+        &self.inner.cache
+    }
+
+    /// Memory needed to hold every chunk of the pack decoded, in bytes.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.inner.decoded_bytes()
     }
 
     /// Cache counters.
@@ -661,13 +768,12 @@ impl PackInner {
 
     /// Cache counters.
     pub fn stats(&self) -> PackStats {
-        let used = self.clock.lock().map(|c| c.used).unwrap_or(0);
         PackStats {
             chunk_hits: self.hits.sum(),
             chunk_misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
-            cached_bytes: used as u64,
-            budget_bytes: self.budget as u64,
+            cached_bytes: self.cached.load(Ordering::Relaxed),
+            budget_bytes: self.cache.budget_bytes() as u64,
         }
     }
 
@@ -791,49 +897,73 @@ impl PackInner {
         let mut s = Samples::new(c * ch);
         self.decode_chunk_strided(t, ci, s.as_mut_slice())?;
 
-        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.cache.lock();
         if let Some(existing) = t.slots[ci].load_full() {
             return Ok(existing);
         }
         t.refbits[ci].store(1, Ordering::Relaxed);
         t.slots[ci].store(Some(s.clone()));
-        clock.used += s.bytes();
-        clock.queue.push_back((t.dir_idx, ci as u32));
-        self.evict_locked(&mut clock);
+        st.used += s.bytes();
+        self.cached.fetch_add(s.bytes() as u64, Ordering::Relaxed);
+        st.queue.push_back(Entry {
+            pack: self,
+            tile: t.dir_idx,
+            chunk: ci as u32,
+        });
+        self.cache.evict_locked(&mut st);
         Ok(s)
     }
 
-    fn evict_locked(&self, clock: &mut Clock) {
-        while clock.used > self.budget {
-            let Some((ti, ci)) = clock.queue.pop_front() else {
-                break;
-            };
-            let Some(Ok(info)) = self.tiles[ti as usize].get() else {
-                continue;
-            };
-            let slot = &info.slots[ci as usize];
-            let Some(s) = slot.load_full() else {
-                continue;
-            };
-            if info.refbits[ci as usize].swap(0, Ordering::Relaxed) != 0 && clock.queue.len() > 1 {
-                clock.queue.push_back((ti, ci));
-                continue;
+    /// Drop every decoded chunk of this pack.
+    pub fn clear_cache(&self) {
+        let mut st = self.cache.lock();
+        let me: *const PackInner = self;
+        let mut freed = 0;
+        st.queue.retain(|e| {
+            if e.pack != me {
+                return true;
             }
-            slot.store(None);
-            clock.used -= s.bytes();
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-        }
+            if let Some(Ok(info)) = self.tiles[e.tile as usize].get() {
+                if let Some(s) = info.slots[e.chunk as usize].swap(None) {
+                    freed += s.bytes();
+                }
+            }
+            false
+        });
+        st.used -= freed;
+        self.cached.fetch_sub(freed as u64, Ordering::Relaxed);
     }
 
-    /// Drop every decoded chunk.
-    pub fn clear_cache(&self) {
-        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
-        for (ti, ci) in clock.queue.drain(..) {
-            if let Some(Ok(info)) = self.tiles[ti as usize].get() {
-                info.slots[ci as usize].store(None);
-            }
-        }
-        clock.used = 0;
+    /// Memory needed to hold every chunk of the pack decoded, in bytes.
+    ///
+    /// Read from the tile headers without validating them; a tile whose
+    /// header cannot be read counts as having no duplicate columns.
+    pub fn decoded_bytes(&self) -> u64 {
+        let n = self.samples();
+        let c = self.chunk_size();
+        let data_end = self.map.len() - TRAILER_LEN;
+        (0..self.tiles.len())
+            .filter_map(|i| {
+                let off = usize::try_from(self.dir_entry(i).0)
+                    .ok()
+                    .filter(|&o| o != 0)?;
+                let w = off
+                    .checked_add(TILE_HEADER_LEN)
+                    .filter(|&end| end <= data_end)
+                    .map(|_| usize::from(TileHeader::parse(&self.map[off..]).unique_cols))
+                    .filter(|&w| w > 0 && w <= n)
+                    .unwrap_or(n);
+                let (ncx, ncy) = (w.div_ceil(c), n.div_ceil(c));
+                Some((ncx * c * n * 2 + ncx * ncy * Samples::HEADER_BYTES) as u64)
+            })
+            .sum()
+    }
+}
+
+impl Drop for PackInner {
+    fn drop(&mut self) {
+        // Remove this pack's entries from a cache other packs may share.
+        self.clear_cache();
     }
 }
 

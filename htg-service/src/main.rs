@@ -13,7 +13,7 @@
 //! | `HTG_DOWNLOAD_URL` | URL template for auto-download | None |
 //! | `HTG_DOWNLOAD_GZIP` | Whether downloads are gzipped | false |
 //! | `HTG_PACK` | Extra `.htgpack` files or directories (path-list separated) | None |
-//! | `HTG_CHUNK_CACHE_MB` | Decoded-chunk budget per pack, in MB | 64 |
+//! | `HTG_CHUNK_CACHE_MB` | Decoded-chunk budget shared by all packs, in MB | all chunks of the packs, at most 1/4 of available memory (at least 256 MB) |
 //! | `RUST_LOG` | Log level (e.g., "info", "debug") | "info" |
 //!
 //! ## Endpoints
@@ -113,9 +113,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pack = %pack.path().display(),
             tiles = pack.tiles().len(),
             size_mb = pack.file_len() / 1_000_000,
-            chunk_cache_mb = pack.stats().budget_bytes / (1024 * 1024),
+            decoded_mb = pack.decoded_bytes() >> 20,
             "Loaded pack"
         );
+    }
+    if !srtm_service.packs().is_empty() {
+        let budget = srtm_service.chunk_cache().budget_bytes() as u64;
+        let decoded: u64 = srtm_service.packs().iter().map(|p| p.decoded_bytes()).sum();
+        tracing::info!(
+            budget_mb = budget >> 20,
+            all_chunks_mb = decoded >> 20,
+            "Pack chunk cache"
+        );
+        if budget < decoded {
+            tracing::info!(
+                "The chunk budget holds {}% of the packs' chunks; queries spread wider than that decode chunks repeatedly. Set HTG_CHUNK_CACHE_MB to change it.",
+                budget * 100 / decoded.max(1)
+            );
+        }
     }
     for error in srtm_service.pack_errors() {
         tracing::error!(%error, "Could not open pack");
@@ -141,6 +156,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = Arc::new(AppState { srtm_service });
+    if !state.srtm_service.packs().is_empty() {
+        tokio::spawn(watch_chunk_cache(state.clone()));
+    }
 
     // Build router
     let app = Router::new()
@@ -215,5 +233,30 @@ fn parse_preload_bounds(value: &str) -> Option<Vec<BoundingBox>> {
         None
     } else {
         Some(boxes)
+    }
+}
+
+/// Warn, at most once a minute, while the pack chunk cache is thrashing:
+/// many decodes and a high miss rate over the last minute.
+async fn watch_chunk_cache(state: Arc<AppState>) {
+    let service = &state.srtm_service;
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut last = service.cache_stats();
+    loop {
+        interval.tick().await;
+        let now = service.cache_stats();
+        let misses = now.pack_chunk_misses - last.pack_chunk_misses;
+        let hits = now.pack_chunk_hits - last.pack_chunk_hits;
+        let evictions = now.pack_chunk_evictions - last.pack_chunk_evictions;
+        if misses >= 10_000 && evictions > 0 && misses * 10 > hits + misses {
+            tracing::warn!(
+                misses,
+                hits,
+                evictions,
+                budget_mb = now.pack_budget_bytes >> 20,
+                "Pack chunk cache is thrashing: over 10% of queries in the last minute decoded a chunk. Raise HTG_CHUNK_CACHE_MB if memory allows."
+            );
+        }
+        last = now;
     }
 }

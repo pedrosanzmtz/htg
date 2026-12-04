@@ -23,6 +23,21 @@ struct CacheStats {
     /// Number of cache misses.
     #[pyo3(get)]
     miss_count: u64,
+    /// Pack queries served by an already decoded chunk.
+    #[pyo3(get)]
+    pack_chunk_hits: u64,
+    /// Pack chunks decoded because a query needed them.
+    #[pyo3(get)]
+    pack_chunk_misses: u64,
+    /// Pack chunks dropped to stay within the chunk budget.
+    #[pyo3(get)]
+    pack_chunk_evictions: u64,
+    /// Bytes held by decoded pack chunks.
+    #[pyo3(get)]
+    pack_cached_bytes: u64,
+    /// Decoded-chunk budget in bytes (0 with no packs loaded).
+    #[pyo3(get)]
+    pack_budget_bytes: u64,
 }
 
 #[pymethods]
@@ -40,11 +55,15 @@ impl CacheStats {
 
     fn __repr__(&self) -> String {
         format!(
-            "CacheStats(entry_count={}, hit_count={}, miss_count={}, hit_rate={:.2}%)",
+            "CacheStats(entry_count={}, hit_count={}, miss_count={}, hit_rate={:.2}%, \
+             pack_chunk_misses={}, pack_cached_mb={:.1}, pack_budget_mb={:.1})",
             self.entry_count,
             self.hit_count,
             self.miss_count,
-            self.hit_rate() * 100.0
+            self.hit_rate() * 100.0,
+            self.pack_chunk_misses,
+            self.pack_cached_bytes as f64 / f64::from(1 << 20),
+            self.pack_budget_bytes as f64 / f64::from(1 << 20),
         )
     }
 }
@@ -84,6 +103,25 @@ impl PreloadStats {
     }
 }
 
+/// `SrtmServiceBuilder::build` returns a `Result` when htg's `download`
+/// feature is on (as in a workspace build with `--all-features`) and the
+/// service otherwise; accept both.
+trait IntoService {
+    fn into_service(self) -> PyResult<htg_lib::SrtmService>;
+}
+
+impl IntoService for htg_lib::SrtmService {
+    fn into_service(self) -> PyResult<htg_lib::SrtmService> {
+        Ok(self)
+    }
+}
+
+impl IntoService for htg_lib::Result<htg_lib::SrtmService> {
+    fn into_service(self) -> PyResult<htg_lib::SrtmService> {
+        self.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
 /// SRTM elevation service with LRU caching.
 ///
 /// This is the main interface for querying elevation data from SRTM .hgt files.
@@ -104,15 +142,24 @@ impl SrtmService {
     /// Args:
     ///     data_dir: Path to directory containing .hgt files.
     ///     cache_size: Maximum number of tiles to keep in cache (default: 100).
+    ///     chunk_cache_mb: Memory for decoded chunks of .htgpack packs, in MB,
+    ///         shared by all packs. By default it holds every chunk of the
+    ///         loaded packs, capped at a quarter of available memory (at
+    ///         least 256 MB). A decoded SRTM1 tile takes about 14 MB.
     ///
     /// Returns:
     ///     A new SrtmService instance.
     #[new]
-    #[pyo3(signature = (data_dir, cache_size=100))]
-    fn new(data_dir: &str, cache_size: u64) -> Self {
-        SrtmService {
-            inner: Arc::new(htg_lib::SrtmService::new(data_dir, cache_size)),
+    #[pyo3(signature = (data_dir, cache_size=100, chunk_cache_mb=None))]
+    fn new(data_dir: &str, cache_size: u64, chunk_cache_mb: Option<usize>) -> PyResult<Self> {
+        let mut builder = htg_lib::SrtmServiceBuilder::new(data_dir).cache_size(cache_size);
+        if let Some(mb) = chunk_cache_mb {
+            builder = builder.chunk_cache_bytes(mb.saturating_mul(1 << 20));
         }
+        let inner = builder.build().into_service()?;
+        Ok(SrtmService {
+            inner: Arc::new(inner),
+        })
     }
 
     /// Get elevation at the specified coordinates using nearest-neighbor lookup.
@@ -311,6 +358,11 @@ impl SrtmService {
             entry_count: stats.entry_count,
             hit_count: stats.hit_count,
             miss_count: stats.miss_count,
+            pack_chunk_hits: stats.pack_chunk_hits,
+            pack_chunk_misses: stats.pack_chunk_misses,
+            pack_chunk_evictions: stats.pack_chunk_evictions,
+            pack_cached_bytes: stats.pack_cached_bytes,
+            pack_budget_bytes: stats.pack_budget_bytes,
         }
     }
 

@@ -154,10 +154,14 @@ every `*.htgpack` in its data directory. More packs can be added with
 
 ### Memory
 
-Decoded chunks are kept up to a byte budget per pack (`HTG_CHUNK_CACHE_MB`,
-`SrtmServiceBuilder::chunk_cache_bytes`, default 64 MB). A decoded SRTM1 tile
-takes about 14 MB after duplicate columns are removed (2 KB per 32×32
-chunk, about 6,800 chunks).
+Decoded chunks are kept up to one byte budget shared by all of a service's
+packs (`HTG_CHUNK_CACHE_MB`, `SrtmServiceBuilder::chunk_cache_bytes`, Python
+`chunk_cache_mb`). By default the budget holds every chunk of the loaded
+packs, capped at a quarter of the memory available to the process (the
+cgroup limit in a container), and at least 256 MB. A pack opened on its own
+with `Pack::open` gets 64 MB; packs can share a `ChunkCache` with
+`Pack::open_with_shared_cache`. A decoded SRTM1 tile takes about 14 MB after
+duplicate columns are removed (2 KB per 32×32 chunk, about 6,800 chunks).
 
 Size the budget to the area your queries actually cover. If queries fall all
 over a region larger than the budget, most of them decode a chunk (about
