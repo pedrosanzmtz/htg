@@ -1,6 +1,6 @@
 //! Release comparison benchmark: see run.sh. Each mode runs in a fresh
 //! process: warm (preload, then 1M random queries and a path walk), first
-//! (first-touch latency), batch (one cold 200k-point batch), preload,
+//! (first-touch latency), warm4 (warm, 4 threads), batch (one cold 200k-point batch), preload,
 //! defaults (random queries with default settings, so the default chunk
 //! budget) and budget64 (random queries with a 64 MB chunk budget).
 //! Region: the Alps, N43-47 E006-010 (25 SRTM1 tiles).
@@ -53,6 +53,21 @@ fn main() {
             let (mut la, mut lo) = (45.5, 7.5); let t = Instant::now(); let mut acc = 0f64;
             for _ in 0..1_000_000 { la += 2e-8; lo += 3e-8; acc += s.get_elevation_interpolated(la, lo).ok().flatten().unwrap_or(0.0); }
             println!("warm_local_interp_ns,{:.0},{}", t.elapsed().as_nanos() as f64 / 1e6, acc as i64);
+        }
+        "warm4" => {
+            // Random nearest queries on 4 threads, everything decoded.
+            s.preload(None);
+            let p = pts(1_000_000, 7);
+            for &(la, lo) in &p[..200_000] { std::hint::black_box(s.get_elevation(la, lo).ok()); }
+            let t = Instant::now();
+            let acc: i64 = std::thread::scope(|sc| {
+                let hs: Vec<_> = p.chunks(p.len() / 4).map(|part| {
+                    let s = &s;
+                    sc.spawn(move || part.iter().map(|&(la, lo)| s.get_elevation(la, lo).ok().flatten().unwrap_or(0) as i64).sum::<i64>())
+                }).collect();
+                hs.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            println!("warm4_nearest_ns,{:.1},{acc}", t.elapsed().as_nanos() as f64 / p.len() as f64);
         }
         "first" => {
             let p = pts(22_000, 99);

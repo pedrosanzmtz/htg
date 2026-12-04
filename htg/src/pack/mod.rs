@@ -36,6 +36,7 @@ mod format;
 mod predict;
 mod read;
 mod rice;
+mod slots;
 mod write;
 
 pub(crate) use read::{decode_parallel, ChunkRef, TileInfo};

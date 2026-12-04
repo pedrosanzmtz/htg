@@ -619,3 +619,53 @@ fn preload_is_chunk_granular_and_respects_budget() {
     let s = small.cache_stats();
     assert!(s.pack_cached_bytes <= s.pack_budget_bytes);
 }
+
+/// Readers on several threads while a tiny budget makes chunks evict and
+/// refill constantly: every answer must still match the `.hgt` tiles, so a
+/// reader never accepts a chunk that was being replaced under it.
+#[test]
+fn concurrent_reads_with_constant_eviction_match_hgt() {
+    // Room for 16 chunks of 32x32.
+    let (_h, _p, packed, hgt, tiles) = pack_and_hgt_services(16 * 32 * 32 * 2);
+    let mut rng = Rng(99);
+    let coords: Vec<(f64, f64)> = (0..40_000)
+        .map(|i| {
+            let ((lat, lon), _) = &tiles[i % 2];
+            (*lat as f64 + rng.unit(), *lon as f64 + rng.unit())
+        })
+        .collect();
+    let want_n: Vec<_> = coords
+        .iter()
+        .map(|&(a, b)| hgt.get_elevation(a, b).unwrap())
+        .collect();
+    let want_i: Vec<_> = coords
+        .iter()
+        .map(|&(a, b)| {
+            hgt.get_elevation_interpolated(a, b)
+                .unwrap()
+                .map(f64::to_bits)
+        })
+        .collect();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (packed, coords, want_n, want_i) = (&packed, &coords, &want_n, &want_i);
+            s.spawn(move || {
+                // Each thread walks the points from a different start.
+                let n = coords.len();
+                for k in 0..n {
+                    let i = (k + t * n / 4) % n;
+                    let (a, b) = coords[i];
+                    assert_eq!(packed.get_elevation(a, b).unwrap(), want_n[i], "point {i}");
+                    let got = packed
+                        .get_elevation_interpolated(a, b)
+                        .unwrap()
+                        .map(f64::to_bits);
+                    assert_eq!(got, want_i[i], "point {i}");
+                }
+            });
+        }
+    });
+    let s = packed.cache_stats();
+    assert!(s.pack_chunk_evictions > 1000, "{s:?}");
+    assert!(s.pack_cached_bytes <= s.pack_budget_bytes, "{s:?}");
+}

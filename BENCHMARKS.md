@@ -19,6 +19,30 @@ htg is a high-performance SRTM elevation service built in Rust, designed to solv
 first touch and cold batches, 2.7× faster preload, at a ninth of the disk
 size of `.hgt`. See [v0.6.0](#v060-faster-pack-reads).
 
+## Unreleased: lock-free chunk slots (#100)
+
+Same program as the release comparison, main (after #101) against this
+change, 32×32 Alps pack, median of 5 interleaved runs (ranges in the raw
+runs, [`results-seqlock.csv`](benchmarks/release-compare/results-seqlock.csv)).
+
+| Workload | Before | After | Change |
+|---|---|---|---|
+| Random point, warm, nearest | 181 ns | **150 ns** | −17% |
+| Random point, warm, interpolated | 241 ns | 269 ns | +12% |
+| Walking a path, interpolated | 49 ns | **39 ns** | −20% |
+| Random point, warm, 4 threads | 60 ns | **52 ns** | −14% |
+| Random queries, 64 MB budget (too small) | 6.7 µs | **6.1 µs** | −8% |
+| First 2,000 queries / next 20,000 | 11.8 / 8.1 µs | 11.9 / 8.1 µs | 0% |
+| 200,000-point batch, cold | 2.4 µs/pt | 2.2 µs/pt | −6% |
+| `preload(None)` | 502 ms | 512 ms | +2% |
+
+The study's targets (106 ns random, 33 ns at 4 threads) were not reached.
+Random interpolated queries over the whole region got slower: they read two
+cache lines of samples per query, and that second miss overlaps less with the
+rest of the query than before. Over one tile they cost the same, and in a
+small area they are faster. A plain loop of queries spread over 25 tiles is
+the worst case; tracks and sites are the common one.
+
 ## Unreleased: Python NumPy API (#101)
 
 Python (`srtm_rs` built for 3.10 at 0.6.0 and with this change), Alps,
