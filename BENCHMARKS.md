@@ -91,6 +91,19 @@ A warm pack is now faster than `.hgt`: its decoded data is about half the
 bytes of a tile (duplicate columns removed), so more of it stays in CPU
 caches, and its lookup chain is as short as the `.hgt` one.
 
+### Unreleased: 32×32 chunks by default (#96)
+
+Same reader (with #95), Alps, page cache warm, median of 3 runs.
+
+| | `.hgt` | pack, 64×64 | pack, 32×32 (new default) |
+|---|---|---|---|
+| Size | 648 MB | 69.9 MB | 72.0 MB |
+| First 2,000 random queries, average | 4.5 µs | 38.5 µs | **11.9 µs** |
+| Next 20,000 random queries, average | 1.7 µs | 27.7 µs | **9.3 µs** |
+| Random queries, 64 MB budget (too small) | 0.2 µs | 27.0 µs | **7.6 µs** |
+| Warm, random nearest, 1 thread | – | 153 ns | 145 ns |
+| Warm, nearby interpolated, 1 thread | – | 51 ns | 54 ns |
+
 ## Benchmark Suite
 
 We provide three benchmark scripts in the `benchmarks/` directory:

@@ -105,8 +105,9 @@ enum Commands {
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<commands::pack::BBox>,
 
-        /// Chunk edge in samples (16, 32, 64, 128 or 256)
-        #[arg(long, default_value = "64")]
+        /// Chunk edge in samples: 16 (fastest first query, +8% size), 32
+        /// (default), 64 (smallest that is still fast), 128 or 256
+        #[arg(long, default_value = "32")]
         chunk: usize,
 
         /// Tiles to encode in parallel

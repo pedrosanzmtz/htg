@@ -312,7 +312,7 @@ would) and much smaller:
 |---|---|
 | Raw `.hgt` | 648 MB |
 | `.hgt.zip` | 215 MB |
-| `.htgpack` | 70 MB |
+| `.htgpack` | 72 MB (70 MB with `--chunk 64`) |
 
 ```bash
 htg pack ./srtm1/ -o alps.htgpack --bbox 43,6,48,11   # reads .hgt and .hgt.zip
@@ -325,7 +325,7 @@ Put the pack in `HTG_DATA_DIR`. The service, CLI and Python bindings pick it
 up automatically and serve its tiles before any `.hgt` files. The data
 directory can be read-only.
 
-Decoded 64×64 chunks are cached up to `HTG_CHUNK_CACHE_MB` per pack (default
+Decoded chunks (32×32 by default) are cached up to `HTG_CHUNK_CACHE_MB` per pack (default
 64 MB, about 4.5 SRTM1 tiles' worth). If queries are spread across a whole
 region, size the budget to that region (about 14 MB per SRTM1 tile). The
 format is specified in [docs/htgpack-format.md](docs/htgpack-format.md), and

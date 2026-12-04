@@ -18,6 +18,14 @@ Releases before 0.5.0 are listed on the
   - exact integer floor/round instead of libm calls, which also speeds up
     interpolated `.hgt` queries by about 25%.
   Results are bit-identical to 0.5.0.
+- **`htg pack` makes 32×32 chunks by default** (#96), down from 64×64.
+  Packs are 2.9% larger (Alps: 70.0 → 72.0 MB) and the first query into an
+  area is about 3 times faster (27.7 → 9.3 µs), as is each miss when the
+  chunk budget is too small (27 → 7.6 µs). Warm speed is unchanged. Existing
+  packs keep working; `--chunk 64` gives the old layout and `--chunk 16` a
+  further 3x on first queries for about 8% more size.
+- CRC-32C uses the CPU's CRC instruction (SSE4.2 or ARMv8 CRC) with a
+  slicing-by-8 fallback, so opening tiles and `htg verify` are faster.
 
 ## [0.5.0] - 2026-12-04
 

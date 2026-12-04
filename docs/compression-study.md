@@ -59,8 +59,11 @@ Three ideas carry the result:
 | 128×128 | −1.0% | 120 µs | 33 KB |
 | Whole tile | −1.4% | 47 ms | 13.75 MB |
 
-64×64 is the knee and the default. The chunk size is stored per pack, so
-`htg pack --chunk 32` is available for latency-sensitive deployments.
+64×64 was the first default. From 0.6 the default is 32×32: with the Rice
+codec it costs only 2.9% in size and cuts the first-query decode, and every
+miss when the chunk budget is too small, by about 3 times. `--chunk 16`
+gets within 1.5x of `.hgt` first-query time for about 11% more size. The
+chunk size is stored per pack, so older packs keep working.
 
 ## Why Rice first, rANS later
 
