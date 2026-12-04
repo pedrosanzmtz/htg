@@ -13,7 +13,7 @@ Existing elevation services (e.g., Python/Flask) consume excessive memory (7GB+)
 
 ## Features
 
-- **Fast**: <10ms response time for cached tiles
+- **Fast**: ~50 ns per warm query in Rust, lock-free, scaling across threads ([benchmarks](BENCHMARKS.md))
 - **Memory Efficient**: <100MB with 100 cached tiles (vs 7GB in Python)
 - **Offline**: No internet required, works with local `.hgt` or `.hgt.zip` files
 - **Compressed Packs**: Lossless `.htgpack` region files, ~12x smaller than raw `.hgt` and ~3x smaller than `.hgt.zip`
@@ -328,7 +328,10 @@ directory can be read-only.
 Decoded 64×64 chunks are cached up to `HTG_CHUNK_CACHE_MB` per pack (default
 64 MB, about 4.5 SRTM1 tiles' worth). If queries are spread across a whole
 region, size the budget to that region (about 14 MB per SRTM1 tile). The
-format is specified in [docs/htgpack-format.md](docs/htgpack-format.md).
+format is specified in [docs/htgpack-format.md](docs/htgpack-format.md), and
+[docs/compression-study.md](docs/compression-study.md) explains how it gets
+this small and what else was measured. Changes per release are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## CLI Tool
 

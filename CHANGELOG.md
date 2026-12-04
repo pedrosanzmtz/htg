@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to htg (crate `htg`, PyPI `srtm-rs`, Docker `htg-service`).
+Releases before 0.5.0 are listed on the
+[GitHub releases page](https://github.com/pedrosanzmtz/htg/releases).
+
+## [0.5.0] - 2026-12-04
+
+### Added
+- **Compressed `.htgpack` region packs** (#87). One file per region, lossless,
+  served before `.hgt` files and memory-mapped in place.
+  - Alps, 25 SRTM1 tiles: 648 MB raw, 215 MB as `.hgt.zip`, **70 MB packed**.
+    On 107 sample tiles the pack is 12.4x smaller than raw.
+  - Every pack is checked bit-for-bit while it is written, and `htg verify`
+    can check it again against the source tiles.
+  - New CLI commands: `htg pack`, `htg unpack`, `htg verify` and
+    `htg info <file>.htgpack`.
+  - New settings: `HTG_PACK` (more packs) and `HTG_CHUNK_CACHE_MB`
+    (decoded-chunk budget per pack, default 64 MB).
+  - How it works: [docs/compression-study.md](docs/compression-study.md).
+    Format spec: [docs/htgpack-format.md](docs/htgpack-format.md).
+- Python 3.14 wheels (#91).
+
+### Changed
+- **Faster warm queries** (#86). Cached tiles are now read through a
+  lock-free table instead of a cache lookup on every query. On an Intel N95:
+  - single nearest query: 169 → 49 ns;
+  - single interpolated query: 162 → 62 ns;
+  - 4 threads: 159 → 21 ns per query (about 48 million queries per second),
+    because threads no longer contend on the cache.
+- Dependency updates (#91): PyO3 0.30, geojson 1.0, axum 0.8, zip 9,
+  reqwest 0.13, thiserror 2. The Docker image builds with Rust 1.100.
+
+### Fixed
+- **SRTM3 auto-download** (#85) picked the ArduPilot folder from five rough
+  bounding boxes and got about 930 of 14,301 tiles wrong. The folder now comes
+  from an exact table generated from the server's listings, covering all nine
+  folders (including Antarctic, Arctic, Islands and Misc). Coordinates with
+  no tile return `None` instead of a URL that 404s.
+- Docs: ArduPilot SRTM1 URLs have no continent folder (#84).
+
+### Breaking
+- Functions in `htg::geojson` take and return geojson **1.0** types
+  (`Geometry`, `GeometryValue`, `Position`). Callers using geojson 0.24 must
+  upgrade it.
+
+### Known limits
+- A pack trades disk for RAM: a fully decoded SRTM1 tile takes about 14 MB.
+  If queries roam over more tiles than `HTG_CHUNK_CACHE_MB` holds, most
+  queries decode a chunk (26 µs instead of under 0.1 µs). Size the budget to
+  the area you query.
+- Batch queries go point by point when packs are loaded. Parallel decoding,
+  a smaller rANS codec (about 7%) and a shared budget across packs are
+  planned in #83.
+
+[0.5.0]: https://github.com/pedrosanzmtz/htg/compare/v0.4.0...v0.5.0
