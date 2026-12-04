@@ -15,6 +15,54 @@ htg is a high-performance SRTM elevation service built in Rust, designed to solv
 - **3.5x faster than srtm.py** (most popular, 256 GitHub stars)
 - **241,000x faster than srtm4** (subprocess-based architecture)
 
+## v0.5.0: Warm Queries and Compressed Packs
+
+Criterion micro-benchmarks (`cargo bench -p htg`), Intel N95 (4 cores),
+Linux, release profile.
+
+### Lock-free warm path (#86)
+
+Cached tiles are read through a dense table of atomic slots (`arc-swap`)
+instead of a `moka` lookup and `Arc` clone per query. `moka` still decides
+what stays cached.
+
+| Benchmark | v0.4.0 | v0.5.0 | Change |
+|---|---|---|---|
+| `single_nearest_cached` | 169 ns | **49 ns** | −71% |
+| `single_interpolated_cached` | 162 ns | **62 ns** | −62% |
+| `parallel_4_threads_nearest_cached` (wall time per query) | 159 ns | **21 ns** | −86%, ~48M queries/s |
+| `batch_1000_same_tile` | 36.1 µs | 35.5 µs | unchanged |
+
+In v0.4.0 four threads were no faster than one, because every query
+contended on the same cache entry. They now scale.
+
+### `.htgpack` packs (#87)
+
+Size, 25 Alps SRTM1 tiles (N43–N47, E006–E010):
+
+| Format | Size |
+|---|---|
+| Raw `.hgt` | 648 MB |
+| `.hgt.zip` | 215 MB |
+| `.htgpack` | **70 MB** (bit-exact) |
+
+On 107 sample tiles across terrain types the pack is 12.4x smaller than raw.
+Packing the Alps took 5 s on 2 cores (175 MB peak RSS).
+
+Query latency on the Alps, one thread:
+
+| Workload | `.hgt` (v0.5.0) | pack |
+|---|---|---|
+| Warm, queries within 0.3° | 67 ns | 81–90 ns |
+| Warm, random over all 25 tiles, 512 MB chunk budget | 221 ns | 317 ns |
+| Warm, random over all 25 tiles, 64 MB budget (too small) | 221 ns | 26 µs |
+| First queries (cold) | 264 µs | 37 µs |
+
+A pack is slightly slower when warm and much faster cold. A decoded SRTM1
+tile takes about 14 MB, so set `HTG_CHUNK_CACHE_MB` to cover the area you
+query. The design and the alternatives measured are in
+[docs/compression-study.md](docs/compression-study.md).
+
 ## Benchmark Suite
 
 We provide three benchmark scripts in the `benchmarks/` directory:
@@ -29,8 +77,8 @@ These benchmarks measure the htg-service Docker container against project succes
 
 ### Test Environment
 - **Platform:** Docker container (linux/amd64)
-- **Hardware:** [To be measured]
-- **htg Version:** [To be measured]
+- **Hardware:** not recorded
+- **htg Version:** 0.1.0
 - **Cache Size:** 100 tiles
 - **Test Data:** Real SRTM data (mixed SRTM1/SRTM3)
 
@@ -298,12 +346,13 @@ See `benchmarks/README.md` for detailed instructions.
 
 | Version | Date | Memory (100 tiles) | Latency (p50) | Throughput | Notes |
 |---------|------|--------------------|---------------|------------|-------|
-| 0.1.0 | [TBD] | ~95MB | <1ms | >10,000/s | Initial benchmarks |
-| 0.2.0 | [TBD] | - | - | - | Added bilinear interpolation |
-| 0.2.1 | [TBD] | - | - | - | Performance optimizations |
+| 0.1.0 | - | ~95MB | <1ms | >10,000/s | Initial benchmarks |
+| 0.2.0 | - | - | - | - | Added bilinear interpolation |
+| 0.2.1 | 2025-12-22 | - | 0.4 µs | 148,885/s (Python, 1 thread) | Performance optimizations |
+| 0.5.0 | 2026-12-04 | - | 49 ns (Rust, warm) | ~48M/s (Rust, 4 threads) | Lock-free warm path, `.htgpack` packs |
 
 ---
 
-**Last Updated:** 2025-12-22
-**Benchmark Version:** 1.0
-**HTG Version:** 0.2.1
+**Last Updated:** 2026-12-04
+**Benchmark Version:** 1.1
+**HTG Version:** 0.5.0
