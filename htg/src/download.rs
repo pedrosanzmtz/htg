@@ -77,8 +77,9 @@ pub enum SrtmSource {
     /// ArduPilot terrain server - SRTM3 (3 arc-second, ~90m resolution).
     /// URL pattern: `https://terrain.ardupilot.org/SRTM3/{continent}/{filename}.hgt.zip`
     ///
-    /// Files are organized by continent subdirectories:
-    /// - North_America, South_America, Eurasia, Africa, Australia
+    /// Files are organized in nine subdirectories: Africa, Antarctic, Arctic,
+    /// Australia, Eurasia, Islands, Misc, North_America, South_America.
+    /// The folder for each tile comes from [`coords_to_continent`].
     ///
     /// Lower resolution (~2.8MB per tile) - faster downloads, less storage.
     ArduPilotSrtm3,
@@ -231,10 +232,10 @@ impl DownloadConfig {
 
     /// Create a configuration for ArduPilot terrain server (SRTM1 - high resolution).
     ///
-    /// Uses <https://terrain.ardupilot.org/SRTM1/{continent}/{filename}.hgt.zip>
+    /// Uses <https://terrain.ardupilot.org/SRTM1/{filename}.hgt.zip>
     ///
     /// This is a free, public SRTM data source that doesn't require authentication.
-    /// Tiles are organized by continent subdirectories.
+    /// SRTM1 tiles sit in one flat directory (no continent subfolders).
     ///
     /// SRTM1 provides 1 arc-second (~30m) resolution with ~25MB per tile.
     /// For smaller downloads, use [`ardupilot_srtm3`](Self::ardupilot_srtm3).
@@ -245,7 +246,7 @@ impl DownloadConfig {
     /// use htg::download::DownloadConfig;
     ///
     /// let config = DownloadConfig::ardupilot();
-    /// // Downloads from https://terrain.ardupilot.org/SRTM1/Eurasia/N35E138.hgt.zip
+    /// // Downloads from https://terrain.ardupilot.org/SRTM1/N35E138.hgt.zip
     /// ```
     pub fn ardupilot() -> Self {
         Self::ardupilot_srtm1()
@@ -253,7 +254,7 @@ impl DownloadConfig {
 
     /// Create a configuration for ArduPilot terrain server (SRTM1 - high resolution).
     ///
-    /// Uses <https://terrain.ardupilot.org/SRTM1/{continent}/{filename}.hgt.zip>
+    /// Uses <https://terrain.ardupilot.org/SRTM1/{filename}.hgt.zip> (flat directory).
     ///
     /// SRTM1 provides 1 arc-second (~30m) resolution with ~25MB per tile.
     pub fn ardupilot_srtm1() -> Self {
@@ -393,10 +394,7 @@ impl Downloader {
                 let continent =
                     coords_to_continent(lat, lon).ok_or_else(|| SrtmError::DownloadFailed {
                         filename: format!("{}.hgt", base_name),
-                        reason: format!(
-                            "Coordinates ({}, {}) do not map to a known continent",
-                            lat, lon
-                        ),
+                        reason: format!("No ArduPilot SRTM3 tile at ({}, {})", lat, lon),
                     })?;
 
                 Ok(format!(
@@ -537,47 +535,38 @@ impl Downloader {
     }
 }
 
-/// Map coordinates to ArduPilot continent subdirectory.
+/// Map coordinates to the ArduPilot SRTM3 folder that holds their tile.
 ///
-/// Returns the continent name used in ArduPilot's SRTM directory structure,
-/// or `None` if the coordinates don't map to a known continent.
+/// ArduPilot files SRTM3 tiles under nine folders: `Africa`, `Antarctic`,
+/// `Arctic`, `Australia`, `Eurasia`, `Islands`, `Misc`, `North_America` and
+/// `South_America`. The folder is not a pure function of geography (islands,
+/// polar tiles and some coastal tiles are filed separately), so this looks the
+/// tile up in a table generated from the server listing by
+/// `scripts/gen_srtm3_folders.py`.
 ///
-/// The mapping is based on approximate geographic boundaries:
-/// - North_America: 15°N to 60°N, 170°W to 50°W
-/// - South_America: 60°S to 15°N, 90°W to 30°W
-/// - Australia: 50°S to 10°S, 110°E to 180°E
-/// - Africa: 35°S to 35°N, 20°W to 55°E
-/// - Eurasia: 0°N to 60°N, 15°W to 180°E (fallback for overlapping regions)
-///
-/// Note: Some regions may overlap. Priority order is used to resolve conflicts.
+/// The tile is the one containing the coordinate (its south-west corner is
+/// `(floor(lat), floor(lon))`). Returns `None` if the server has no tile there
+/// (open ocean) or the coordinate is out of range.
 pub fn coords_to_continent(lat: f64, lon: f64) -> Option<&'static str> {
-    // North America: 15°N to 60°N, -170° to -50°
-    if (15.0..=60.0).contains(&lat) && (-170.0..=-50.0).contains(&lon) {
-        return Some("North_America");
-    }
+    use crate::srtm3_folders::{FOLDERS, RUNS};
 
-    // South America: -60° to 15°N, -90° to -30°
-    if (-60.0..=15.0).contains(&lat) && (-90.0..=-30.0).contains(&lon) {
-        return Some("South_America");
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
     }
-
-    // Australia: -50° to -10°, 110° to 180°
-    if (-50.0..=-10.0).contains(&lat) && (110.0..=180.0).contains(&lon) {
-        return Some("Australia");
+    let tile_lat = lat.floor() as i32;
+    let tile_lon = lon.floor() as i32;
+    if !(-90..90).contains(&tile_lat) || !(-180..180).contains(&tile_lon) {
+        return None;
     }
-
-    // Africa: -35° to 35°N, -20° to 55°
-    if (-35.0..=35.0).contains(&lat) && (-20.0..=55.0).contains(&lon) {
-        return Some("Africa");
+    let idx = ((tile_lat + 90) * 360 + (tile_lon + 180)) as u32;
+    // Last run starting at or before idx.
+    let run = RUNS
+        .partition_point(|&(start, _)| start <= idx)
+        .checked_sub(1)?;
+    match RUNS[run].1 {
+        0 => None,
+        id => FOLDERS.get(id as usize - 1).copied(),
     }
-
-    // Eurasia: 0° to 60°N, -15° to 180° (catch-all for remaining landmass)
-    if (0.0..=60.0).contains(&lat) && (-15.0..=180.0).contains(&lon) {
-        return Some("Eurasia");
-    }
-
-    // Islands, Antarctica, or ocean areas not covered
-    None
 }
 
 /// Parse filename components (e.g., "N35E138" -> ("N", "35", "E", "138")).
@@ -732,35 +721,50 @@ mod tests {
     fn test_coords_to_continent() {
         // North America
         assert_eq!(coords_to_continent(40.0, -100.0), Some("North_America"));
-        assert_eq!(coords_to_continent(36.0, -117.0), Some("North_America")); // Death Valley
+        assert_eq!(coords_to_continent(36.5, -116.5), Some("North_America")); // Death Valley
 
         // South America
-        assert_eq!(coords_to_continent(-4.0, -61.0), Some("South_America")); // Amazon
-        assert_eq!(coords_to_continent(-34.0, -58.0), Some("South_America")); // Buenos Aires
+        assert_eq!(coords_to_continent(-3.5, -60.5), Some("South_America")); // Amazon
+        assert_eq!(coords_to_continent(-34.6, -58.4), Some("South_America")); // Buenos Aires
 
         // Australia
-        assert_eq!(coords_to_continent(-34.0, 151.0), Some("Australia")); // Sydney
+        assert_eq!(coords_to_continent(-33.9, 151.2), Some("Australia")); // Sydney
         assert_eq!(coords_to_continent(-25.0, 133.0), Some("Australia")); // Central Australia
 
         // Africa
-        assert_eq!(coords_to_continent(30.0, 31.0), Some("Africa")); // Cairo
-        assert_eq!(coords_to_continent(-34.0, 18.0), Some("Africa")); // Cape Town
+        assert_eq!(coords_to_continent(30.0, 31.2), Some("Africa")); // Cairo
+        assert_eq!(coords_to_continent(-33.9, 18.4), Some("Africa")); // Cape Town
 
         // Eurasia
-        assert_eq!(coords_to_continent(35.0, 138.0), Some("Eurasia")); // Mount Fuji
-        assert_eq!(coords_to_continent(51.0, 0.0), Some("Eurasia")); // London
-        assert_eq!(coords_to_continent(55.0, 37.0), Some("Eurasia")); // Moscow
+        assert_eq!(coords_to_continent(35.36, 138.73), Some("Eurasia")); // Mount Fuji
+        assert_eq!(coords_to_continent(51.5, -0.1), Some("Eurasia")); // London
+        assert_eq!(coords_to_continent(55.75, 37.6), Some("Eurasia")); // Moscow
     }
 
     #[test]
-    fn test_coords_to_continent_edge_cases() {
-        // Boundaries
-        assert_eq!(coords_to_continent(15.0, -170.0), Some("North_America")); // Edge of NA
-        assert_eq!(coords_to_continent(60.0, -50.0), Some("North_America")); // NE corner
+    fn test_coords_to_continent_extra_folders() {
+        // Folders the old bounding-box mapping never returned
+        assert_eq!(coords_to_continent(-69.5, 0.5), Some("Antarctic"));
+        assert!(coords_to_continent(64.1, -21.9).is_some()); // Reykjavik
+        assert!(coords_to_continent(21.3, -157.8).is_some()); // Honolulu
+    }
 
-        // Areas outside defined continents
-        assert_eq!(coords_to_continent(-70.0, 0.0), None); // Antarctica
-        assert_eq!(coords_to_continent(0.0, -150.0), None); // Pacific Ocean
+    #[test]
+    fn test_coords_to_continent_none() {
+        assert_eq!(coords_to_continent(0.5, -150.5), None); // Pacific Ocean
+        assert_eq!(coords_to_continent(f64::NAN, 0.0), None);
+        assert_eq!(coords_to_continent(95.0, 0.0), None);
+        assert_eq!(coords_to_continent(0.0, 200.0), None);
+    }
+
+    #[test]
+    fn test_srtm3_folder_table_is_well_formed() {
+        use crate::srtm3_folders::{FOLDERS, RUNS};
+        assert_eq!(RUNS[0].0, 0);
+        assert!(RUNS.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 != w[1].1));
+        assert!(RUNS
+            .iter()
+            .all(|&(s, id)| s < 180 * 360 && (id as usize) <= FOLDERS.len()));
     }
 
     #[test]
@@ -828,13 +832,19 @@ mod tests {
     }
 
     #[test]
-    fn test_build_url_ardupilot_srtm3_unknown_continent() {
+    fn test_build_url_ardupilot_srtm3_extra_folders() {
         let config = DownloadConfig::ardupilot_srtm3();
         let downloader = Downloader::new(config).unwrap();
 
-        // Antarctica - should fail for SRTM3 (requires continent mapping)
-        let result = downloader.build_url("S70E000");
-        assert!(result.is_err());
+        // Antarctica lives in its own folder on the server
+        let url = downloader.build_url("S70E000").unwrap();
+        assert_eq!(
+            url,
+            "https://terrain.ardupilot.org/SRTM3/Antarctic/S70E000.hgt.zip"
+        );
+
+        // Open ocean has no tile anywhere
+        assert!(downloader.build_url("N00W151").is_err());
     }
 
     #[test]

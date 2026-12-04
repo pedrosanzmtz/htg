@@ -93,6 +93,8 @@
 
 #[cfg(feature = "download")]
 pub mod download;
+#[cfg(feature = "download")]
+mod srtm3_folders;
 
 #[cfg(feature = "geojson")]
 pub mod geojson;
