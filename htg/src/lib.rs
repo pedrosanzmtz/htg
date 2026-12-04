@@ -101,6 +101,7 @@ pub mod geojson;
 
 mod counter;
 pub mod error;
+mod fastmath;
 pub mod filename;
 pub mod pack;
 pub mod service;

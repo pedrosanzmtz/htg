@@ -4,6 +4,21 @@ All notable changes to htg (crate `htg`, PyPI `srtm-rs`, Docker `htg-service`).
 Releases before 0.5.0 are listed on the
 [GitHub releases page](https://github.com/pedrosanzmtz/htg/releases).
 
+## [Unreleased]
+
+### Changed
+- **Faster warm queries on packs** (#95). Packs are now faster than `.hgt`
+  files once warm (Alps, Intel N95, 1 thread): random 314 → 157 ns
+  (`.hgt` 204), nearby interpolated 170 → 49 ns (`.hgt` 64). Changes:
+  - one tile table across all packs, so a query no longer scans packs or
+    reads the tile directory;
+  - interpolation reads its four samples with one chunk lookup when they
+    share a chunk;
+  - decoded chunks are a single allocation (one fewer pointer hop);
+  - exact integer floor/round instead of libm calls, which also speeds up
+    interpolated `.hgt` queries by about 25%.
+  Results are bit-identical to 0.5.0.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
