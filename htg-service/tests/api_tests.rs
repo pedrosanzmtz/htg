@@ -2,7 +2,7 @@
 
 use axum::{routing::get, Router};
 use axum_test::TestServer;
-use geojson::{Geometry, Value as GeoJsonValue};
+use geojson::Geometry;
 use htg::SrtmService;
 use htg_service::{handlers, AppState};
 use serde_json::Value;
@@ -44,7 +44,7 @@ async fn create_test_server(temp_dir: &TempDir) -> TestServer {
         .route("/stats", get(handlers::get_stats))
         .with_state(state);
 
-    TestServer::new(app).unwrap()
+    TestServer::new(app)
 }
 
 #[tokio::test]
@@ -196,7 +196,7 @@ async fn test_geojson_point() {
 
     let server = create_test_server(&temp_dir).await;
 
-    let geometry = Geometry::new(GeoJsonValue::Point(vec![138.5, 35.5]));
+    let geometry = Geometry::new_point([138.5, 35.5]);
 
     let response = server.post("/elevation").json(&geometry).await;
 
@@ -217,10 +217,7 @@ async fn test_geojson_multipoint() {
 
     let server = create_test_server(&temp_dir).await;
 
-    let geometry = Geometry::new(GeoJsonValue::MultiPoint(vec![
-        vec![138.5, 35.5],
-        vec![138.5, 35.5],
-    ]));
+    let geometry = Geometry::new_multi_point([[138.5, 35.5], [138.5, 35.5]]);
 
     let response = server.post("/elevation").json(&geometry).await;
 
@@ -245,11 +242,7 @@ async fn test_geojson_linestring() {
 
     let server = create_test_server(&temp_dir).await;
 
-    let geometry = Geometry::new(GeoJsonValue::LineString(vec![
-        vec![138.5, 35.5],
-        vec![138.5, 35.5],
-        vec![138.5, 35.5],
-    ]));
+    let geometry = Geometry::new_line_string([[138.5, 35.5], [138.5, 35.5], [138.5, 35.5]]);
 
     let response = server.post("/elevation").json(&geometry).await;
 
@@ -275,10 +268,10 @@ async fn test_geojson_multilinestring() {
 
     let server = create_test_server(&temp_dir).await;
 
-    let geometry = Geometry::new(GeoJsonValue::MultiLineString(vec![
-        vec![vec![138.5, 35.5], vec![138.5, 35.5]],
-        vec![vec![138.5, 35.5], vec![138.5, 35.5]],
-    ]));
+    let geometry = Geometry::new_multi_line_string([
+        [[138.5, 35.5], [138.5, 35.5]],
+        [[138.5, 35.5], [138.5, 35.5]],
+    ]);
 
     let response = server.post("/elevation").json(&geometry).await;
 
@@ -304,7 +297,7 @@ async fn test_geojson_missing_tile() {
     let server = create_test_server(&temp_dir).await;
 
     // No tile exists for these coordinates — elevation defaults to 0
-    let geometry = Geometry::new(GeoJsonValue::Point(vec![50.0, 50.0]));
+    let geometry = Geometry::new_point([50.0, 50.0]);
 
     let response = server.post("/elevation").json(&geometry).await;
 
@@ -321,7 +314,7 @@ async fn test_geojson_invalid_coordinates() {
     let server = create_test_server(&temp_dir).await;
 
     // Latitude out of range
-    let geometry = Geometry::new(GeoJsonValue::Point(vec![0.0, 91.0]));
+    let geometry = Geometry::new_point([0.0, 91.0]);
 
     let response = server.post("/elevation").json(&geometry).await;
 

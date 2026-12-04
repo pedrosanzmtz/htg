@@ -1,5 +1,5 @@
 # Stage 1: Generate recipe.json for dependency caching
-FROM lukemathwalker/cargo-chef:latest-rust-1.83-bookworm AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1.100-bookworm AS chef
 WORKDIR /app
 
 # Stage 2: Plan dependencies

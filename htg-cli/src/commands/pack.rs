@@ -112,7 +112,7 @@ fn read_tile_bytes(path: &Path) -> Result<Vec<u8>> {
             zip::ZipArchive::new(file).with_context(|| format!("opening {}", path.display()))?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
-            if entry.name().ends_with(".hgt") {
+            if entry.name().is_ok_and(|n| n.ends_with(".hgt")) {
                 let mut bytes = Vec::with_capacity(entry.size() as usize);
                 entry.read_to_end(&mut bytes)?;
                 return Ok(bytes);

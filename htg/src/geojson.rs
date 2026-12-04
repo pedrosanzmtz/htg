@@ -22,7 +22,7 @@
 //! // Result: {"type": "Point", "coordinates": [138.7274, 35.3606, 3776.0]}
 //! ```
 
-use geojson::{Geometry, Value as GeoJsonValue};
+use geojson::{Geometry, GeometryValue as GeoJsonValue, Position};
 
 use crate::error::{Result, SrtmError};
 use crate::SrtmService;
@@ -74,51 +74,44 @@ use crate::SrtmService;
 /// ```
 pub fn add_elevations_to_geometry(service: &SrtmService, geometry: Geometry) -> Result<Geometry> {
     let new_value = match geometry.value {
-        GeoJsonValue::Point(coord) => {
-            let elevated = add_elevation_to_coord(service, &coord)?;
-            GeoJsonValue::Point(elevated)
-        }
-        GeoJsonValue::MultiPoint(coords) => {
-            let elevated = add_elevation_to_coords(service, &coords)?;
-            GeoJsonValue::MultiPoint(elevated)
-        }
-        GeoJsonValue::LineString(coords) => {
-            let elevated = add_elevation_to_coords(service, &coords)?;
-            GeoJsonValue::LineString(elevated)
-        }
-        GeoJsonValue::MultiLineString(lines) => {
-            let elevated: Result<Vec<_>> = lines
+        GeoJsonValue::Point { coordinates } => GeoJsonValue::Point {
+            coordinates: elevate(service, &coordinates)?,
+        },
+        GeoJsonValue::MultiPoint { coordinates } => GeoJsonValue::MultiPoint {
+            coordinates: elevate_all(service, &coordinates)?,
+        },
+        GeoJsonValue::LineString { coordinates } => GeoJsonValue::LineString {
+            coordinates: elevate_all(service, &coordinates)?,
+        },
+        GeoJsonValue::MultiLineString { coordinates } => GeoJsonValue::MultiLineString {
+            coordinates: coordinates
                 .iter()
-                .map(|line| add_elevation_to_coords(service, line))
-                .collect();
-            GeoJsonValue::MultiLineString(elevated?)
-        }
-        GeoJsonValue::Polygon(rings) => {
-            let elevated: Result<Vec<_>> = rings
+                .map(|line| elevate_all(service, line))
+                .collect::<Result<_>>()?,
+        },
+        GeoJsonValue::Polygon { coordinates } => GeoJsonValue::Polygon {
+            coordinates: coordinates
                 .iter()
-                .map(|ring| add_elevation_to_coords(service, ring))
-                .collect();
-            GeoJsonValue::Polygon(elevated?)
-        }
-        GeoJsonValue::MultiPolygon(polygons) => {
-            let elevated: Result<Vec<_>> = polygons
+                .map(|ring| elevate_all(service, ring))
+                .collect::<Result<_>>()?,
+        },
+        GeoJsonValue::MultiPolygon { coordinates } => GeoJsonValue::MultiPolygon {
+            coordinates: coordinates
                 .iter()
                 .map(|polygon| {
                     polygon
                         .iter()
-                        .map(|ring| add_elevation_to_coords(service, ring))
+                        .map(|ring| elevate_all(service, ring))
                         .collect::<Result<Vec<_>>>()
                 })
-                .collect();
-            GeoJsonValue::MultiPolygon(elevated?)
-        }
-        GeoJsonValue::GeometryCollection(geometries) => {
-            let elevated: Result<Vec<_>> = geometries
+                .collect::<Result<_>>()?,
+        },
+        GeoJsonValue::GeometryCollection { geometries } => GeoJsonValue::GeometryCollection {
+            geometries: geometries
                 .into_iter()
                 .map(|g| add_elevations_to_geometry(service, g))
-                .collect();
-            GeoJsonValue::GeometryCollection(elevated?)
-        }
+                .collect::<Result<_>>()?,
+        },
     };
 
     Ok(Geometry::new(new_value))
@@ -166,6 +159,16 @@ pub fn add_elevation_to_coord(service: &SrtmService, coord: &[f64]) -> Result<Ve
     let elevation = service.get_elevation(lat, lon)?.unwrap_or(0) as f64;
 
     Ok(vec![lon, lat, elevation])
+}
+
+/// Add elevation to one GeoJSON position.
+fn elevate(service: &SrtmService, position: &Position) -> Result<Position> {
+    add_elevation_to_coord(service, position.as_slice()).map(Position::from)
+}
+
+/// Add elevation to a list of GeoJSON positions.
+fn elevate_all(service: &SrtmService, positions: &[Position]) -> Result<Vec<Position>> {
+    positions.iter().map(|p| elevate(service, p)).collect()
 }
 
 /// Add elevations to a list of GeoJSON coordinates.
@@ -269,10 +272,10 @@ mod tests {
 
         let service = SrtmService::new(temp_dir.path(), 10);
 
-        let geometry = Geometry::new(GeoJsonValue::Point(vec![138.5, 35.5]));
+        let geometry = Geometry::new_point([138.5, 35.5]);
         let result = add_elevations_to_geometry(&service, geometry).unwrap();
 
-        if let GeoJsonValue::Point(coord) = result.value {
+        if let GeoJsonValue::Point { coordinates: coord } = result.value {
             assert_eq!(coord.len(), 3);
             assert_eq!(coord[2], 500.0);
         } else {
@@ -287,13 +290,13 @@ mod tests {
 
         let service = SrtmService::new(temp_dir.path(), 10);
 
-        let geometry = Geometry::new(GeoJsonValue::LineString(vec![
-            vec![138.5, 35.5],
-            vec![138.6, 35.6],
-        ]));
+        let geometry = Geometry::new_line_string([[138.5, 35.5], [138.6, 35.6]]);
         let result = add_elevations_to_geometry(&service, geometry).unwrap();
 
-        if let GeoJsonValue::LineString(coords) = result.value {
+        if let GeoJsonValue::LineString {
+            coordinates: coords,
+        } = result.value
+        {
             assert_eq!(coords.len(), 2);
             assert_eq!(coords[0].len(), 3);
             assert_eq!(coords[1].len(), 3);
@@ -310,15 +313,15 @@ mod tests {
         let service = SrtmService::new(temp_dir.path(), 10);
 
         // Simple polygon (triangle)
-        let geometry = Geometry::new(GeoJsonValue::Polygon(vec![vec![
-            vec![138.5, 35.5],
-            vec![138.6, 35.5],
-            vec![138.55, 35.6],
-            vec![138.5, 35.5], // closed ring
-        ]]));
+        let geometry = Geometry::new_polygon([[
+            [138.5, 35.5],
+            [138.6, 35.5],
+            [138.55, 35.6],
+            [138.5, 35.5], // closed ring
+        ]]);
         let result = add_elevations_to_geometry(&service, geometry).unwrap();
 
-        if let GeoJsonValue::Polygon(rings) = result.value {
+        if let GeoJsonValue::Polygon { coordinates: rings } = result.value {
             assert_eq!(rings.len(), 1);
             assert_eq!(rings[0].len(), 4);
             for coord in &rings[0] {
@@ -336,16 +339,15 @@ mod tests {
 
         let service = SrtmService::new(temp_dir.path(), 10);
 
-        let geometry = Geometry::new(GeoJsonValue::GeometryCollection(vec![
-            Geometry::new(GeoJsonValue::Point(vec![138.5, 35.5])),
-            Geometry::new(GeoJsonValue::LineString(vec![
-                vec![138.5, 35.5],
-                vec![138.6, 35.6],
-            ])),
-        ]));
+        let geometry = Geometry::new(GeoJsonValue::GeometryCollection {
+            geometries: vec![
+                Geometry::new_point([138.5, 35.5]),
+                Geometry::new_line_string([[138.5, 35.5], [138.6, 35.6]]),
+            ],
+        });
         let result = add_elevations_to_geometry(&service, geometry).unwrap();
 
-        if let GeoJsonValue::GeometryCollection(geometries) = result.value {
+        if let GeoJsonValue::GeometryCollection { geometries } = result.value {
             assert_eq!(geometries.len(), 2);
         } else {
             panic!("Expected GeometryCollection");

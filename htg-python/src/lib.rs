@@ -148,7 +148,7 @@ impl SrtmService {
             }
         };
         let inner = Arc::clone(&self.inner);
-        let result = py.allow_threads(move || {
+        let result = py.detach(move || {
             if use_floor {
                 inner.get_elevation_floor(lat, lon)
             } else {
@@ -191,7 +191,7 @@ impl SrtmService {
             }
         };
         let inner = Arc::clone(&self.inner);
-        Ok(py.allow_threads(move || {
+        Ok(py.detach(move || {
             if use_floor {
                 inner.get_elevations_batch_floor(&coords, default)
             } else {
@@ -218,7 +218,7 @@ impl SrtmService {
         default: f64,
     ) -> Vec<f64> {
         let inner = Arc::clone(&self.inner);
-        py.allow_threads(move || inner.get_elevations_batch_interpolated(&coords, default))
+        py.detach(move || inner.get_elevations_batch_interpolated(&coords, default))
     }
 
     /// Get elevation at the specified coordinates using bilinear interpolation.
@@ -241,7 +241,7 @@ impl SrtmService {
         lon: f64,
     ) -> PyResult<Option<f64>> {
         let inner = Arc::clone(&self.inner);
-        let result = py.allow_threads(move || inner.get_elevation_interpolated(lat, lon));
+        let result = py.detach(move || inner.get_elevation_interpolated(lat, lon));
         result.map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
@@ -284,7 +284,7 @@ impl SrtmService {
         });
 
         if blocking {
-            let stats = py.allow_threads(|| self.inner.preload(boxes.as_deref()));
+            let stats = py.detach(|| self.inner.preload(boxes.as_deref()));
             Some(PreloadStats {
                 tiles_loaded: stats.tiles_loaded,
                 tiles_already_cached: stats.tiles_already_cached,

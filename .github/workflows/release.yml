@@ -47,6 +47,9 @@ jobs:
     if: needs.check-version.outputs.should_release == 'true'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
@@ -91,7 +94,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --interpreter 3.12 3.13
+          args: --release --out dist --interpreter 3.12 3.13 3.14
           working-directory: htg-python
 
       - name: Upload wheels

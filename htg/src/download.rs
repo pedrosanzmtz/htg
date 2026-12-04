@@ -515,7 +515,11 @@ impl Downloader {
                 reason: format!("Failed to read ZIP entry: {}", e),
             })?;
 
-            let name = zip_file.name().to_lowercase();
+            // Entries whose names cannot be decoded are skipped.
+            let name = zip_file
+                .name()
+                .map(|n| n.to_lowercase())
+                .unwrap_or_default();
             if name.ends_with(".hgt") {
                 let mut contents = Vec::new();
                 zip_file
