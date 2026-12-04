@@ -1,14 +1,13 @@
 //! Reading packs: tile lookup, chunk decoding and the decoded-chunk cache.
 //!
 //!
-//! Decoded chunks are thin reference-counted buffers with a fixed row stride
-//! of one chunk edge, so a warm read goes slot -> samples with no second hop.
-//! CLOCK reference bits live in a side table.
+//! Decoded chunks live in buffers of one chunk edge squared (row stride one
+//! chunk edge) from a pool owned by the [`ChunkCache`]. Each chunk has a
+//! [`Slot`] read without locks or reference counts; see [`super::slots`].
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -20,6 +19,7 @@ use super::format::{
     mask_len, rd_u32, rd_u64, Header, TileHeader, CODEC_RICE, DIR_ENTRY_LEN, FLAG_COLUMN_MASK,
     HEADER_LEN, MAGIC, PREDICTOR_LS6, TILE_HEADER_LEN, TRAILER_LEN,
 };
+use super::slots::{self, Pool, Slot};
 use crate::counter::ShardedCounter;
 use crate::error::{Result, SrtmError};
 use crate::fastmath::{floor_i32, floor_pos, round_pos};
@@ -28,129 +28,6 @@ use crate::tile::VOID_VALUE;
 
 /// Default chunk budget of a pack opened on its own with [`Pack::open`].
 pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
-// ---------------------------------------------------------------------------
-// decoded chunk buffers
-// ---------------------------------------------------------------------------
-
-mod samples {
-    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
-    use std::ptr::NonNull;
-    use std::sync::atomic::{fence, AtomicUsize, Ordering};
-
-    /// Samples start this many bytes into the allocation (one cache line).
-    const DATA_OFFSET: usize = 64;
-
-    #[repr(C, align(64))]
-    pub(super) struct Header {
-        rc: AtomicUsize,
-        len: usize,
-    }
-
-    /// One allocation: a 64-byte header, then `len` samples. The pointer in
-    /// an `ArcSwap` slot leads straight to the samples; no second hop.
-    pub(super) struct Samples(NonNull<Header>);
-
-    // SAFETY: the buffer is immutable once published; the count is atomic.
-    unsafe impl Send for Samples {}
-    unsafe impl Sync for Samples {}
-
-    impl Samples {
-        /// Bytes taken by a buffer's header, on top of its samples.
-        pub(super) const HEADER_BYTES: usize = DATA_OFFSET;
-
-        fn layout(len: usize) -> Layout {
-            Layout::from_size_align(DATA_OFFSET + len * 2, 64).expect("chunk layout")
-        }
-
-        /// Allocate a zeroed buffer of `len` samples.
-        pub(super) fn new(len: usize) -> Self {
-            let layout = Self::layout(len);
-            // SAFETY: layout has non-zero size. Zeroed, so every sample is
-            // initialised even where a decoder skips the padding columns.
-            let p = unsafe { alloc_zeroed(layout) } as *mut Header;
-            let Some(p) = NonNull::new(p) else {
-                handle_alloc_error(layout)
-            };
-            // SAFETY: freshly allocated, properly aligned.
-            unsafe {
-                p.as_ptr().write(Header {
-                    rc: AtomicUsize::new(1),
-                    len,
-                });
-            }
-            Samples(p)
-        }
-
-        #[inline(always)]
-        pub(super) fn data(&self) -> *mut i16 {
-            // SAFETY: the allocation is DATA_OFFSET + len*2 bytes.
-            unsafe { (self.0.as_ptr() as *mut u8).add(DATA_OFFSET) as *mut i16 }
-        }
-
-        pub(super) fn len(&self) -> usize {
-            // SAFETY: header is valid while self lives.
-            unsafe { (*self.0.as_ptr()).len }
-        }
-
-        pub(super) fn as_mut_slice(&mut self) -> &mut [i16] {
-            // SAFETY: called before the buffer is shared.
-            unsafe { std::slice::from_raw_parts_mut(self.data(), self.len()) }
-        }
-
-        pub(super) fn bytes(&self) -> usize {
-            DATA_OFFSET + self.len() * 2
-        }
-
-        /// # Safety
-        /// `off < len`.
-        #[inline(always)]
-        pub(super) unsafe fn get(&self, off: usize) -> i16 {
-            debug_assert!(off < self.len());
-            *self.data().add(off)
-        }
-    }
-
-    impl Clone for Samples {
-        fn clone(&self) -> Self {
-            // SAFETY: header is valid while self lives.
-            unsafe { (*self.0.as_ptr()).rc.fetch_add(1, Ordering::Relaxed) };
-            Samples(self.0)
-        }
-    }
-
-    impl Drop for Samples {
-        fn drop(&mut self) {
-            // SAFETY: header is valid until the count reaches zero.
-            unsafe {
-                if (*self.0.as_ptr()).rc.fetch_sub(1, Ordering::Release) == 1 {
-                    fence(Ordering::Acquire);
-                    let len = (*self.0.as_ptr()).len;
-                    dealloc(self.0.as_ptr() as *mut u8, Self::layout(len));
-                }
-            }
-        }
-    }
-
-    // SAFETY: into_ptr/from_ptr round-trip the same pointer and keep the count.
-    unsafe impl arc_swap::RefCnt for Samples {
-        type Base = Header;
-        fn into_ptr(me: Self) -> *mut Header {
-            let p = me.0.as_ptr();
-            std::mem::forget(me);
-            p
-        }
-        fn as_ptr(me: &Self) -> *mut Header {
-            me.0.as_ptr()
-        }
-        unsafe fn from_ptr(ptr: *const Header) -> Self {
-            Samples(NonNull::new_unchecked(ptr as *mut Header))
-        }
-    }
-}
-
-use samples::Samples;
-type FlatSlot = arc_swap::ArcSwapAny<Option<Samples>>;
 
 // ---------------------------------------------------------------------------
 // tile state
@@ -169,10 +46,7 @@ pub(crate) struct TileInfo {
     ncx: usize,
     log2: u32,
 
-    slots: Box<[FlatSlot]>,
-
-    /// CLOCK reference bits, one byte per chunk.
-    refbits: Box<[AtomicU8]>,
+    slots: Box<[Slot]>,
 
     /// The pack this tile belongs to. Valid for the tile's whole life: the
     /// tile is owned by that `PackInner`, which lives in a `Box`.
@@ -233,6 +107,9 @@ type TileSlot = std::result::Result<Box<TileInfo>, String>;
 /// its packs.
 pub struct ChunkCache {
     budget: AtomicUsize,
+    /// Free buffers in the pool, as of the last change (read without the
+    /// lock to skip it when there are none).
+    free_hint: AtomicUsize,
     state: Mutex<CacheState>,
 }
 
@@ -240,6 +117,9 @@ pub struct ChunkCache {
 struct CacheState {
     queue: VecDeque<Entry>,
     used: usize,
+    /// Chunk buffers. Readers may hold pointers into them for as long as
+    /// the cache lives, so they are recycled, not freed.
+    pool: Pool,
 }
 
 /// A decoded chunk in the CLOCK queue.
@@ -258,6 +138,7 @@ impl ChunkCache {
     pub fn new(budget_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
             budget: AtomicUsize::new(budget_bytes),
+            free_hint: AtomicUsize::new(0),
             state: Mutex::new(CacheState::default()),
         })
     }
@@ -267,7 +148,9 @@ impl ChunkCache {
         self.budget.load(Ordering::Relaxed)
     }
 
-    /// Change the budget. Shrinking it evicts chunks straight away.
+    /// Change the budget. Shrinking it evicts chunks straight away; their
+    /// buffers stay allocated for reuse until the cache is dropped, since a
+    /// reader may still be looking at one.
     pub fn set_budget_bytes(&self, budget_bytes: usize) {
         self.budget.store(budget_bytes, Ordering::Relaxed);
         let mut st = self.lock();
@@ -283,6 +166,12 @@ impl ChunkCache {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Update the free-buffer hint; call with the lock held.
+    fn note_free(&self, st: &CacheState) {
+        self.free_hint
+            .store(st.pool.free_count(), Ordering::Relaxed);
+    }
+
     fn evict_locked(&self, st: &mut CacheState) {
         let budget = self.budget_bytes();
         while st.used > budget {
@@ -295,19 +184,23 @@ impl ChunkCache {
                 continue;
             };
             let slot = &info.slots[e.chunk as usize];
-            let Some(s) = slot.load_full() else {
+            if !slot.is_present() {
                 continue;
-            };
-            if info.refbits[e.chunk as usize].swap(0, Ordering::Relaxed) != 0 && st.queue.len() > 1
-            {
+            }
+            if slot.take_refbit() && st.queue.len() > 1 {
                 st.queue.push_back(e);
                 continue;
             }
-            slot.store(None);
-            st.used -= s.bytes();
-            pack.cached.fetch_sub(s.bytes() as u64, Ordering::Relaxed);
+            let Some(buf) = slot.retire() else {
+                continue;
+            };
+            let len = info.chunk_len();
+            st.pool.give(buf, len);
+            st.used -= len * 2;
+            pack.cached.fetch_sub((len * 2) as u64, Ordering::Relaxed);
             pack.evictions.fetch_add(1, Ordering::Relaxed);
         }
+        self.note_free(st);
     }
 }
 
@@ -686,8 +579,7 @@ impl PackInner {
             nm1: n - 1,
             ncx: usize::from(th.ncx),
             log2: u32::from(self.header.chunk_log2),
-            slots: (0..nchunks).map(|_| FlatSlot::new(None)).collect(),
-            refbits: (0..nchunks).map(|_| AtomicU8::new(0)).collect(),
+            slots: Slot::new_slice(nchunks),
             pack: self as *const PackInner,
             dir_idx: idx as u32,
             nchunks,
@@ -867,7 +759,7 @@ impl PackInner {
         let t = self.tile(lat, lon)?;
         for ci in 0..t.nchunks {
             if !t.present(ci) {
-                self.fill(t, ci)?;
+                self.fill(t, ci, [])?;
             }
         }
         Ok(())
@@ -878,6 +770,8 @@ thread_local! {
     /// Per-thread decode scratch for residuals.
     static SCRATCH: std::cell::RefCell<(Vec<i16>,)> =
         const { std::cell::RefCell::new((Vec::new(),)) };
+    /// Per-thread buffer a chunk is decoded into before it is published.
+    static CHUNK: std::cell::RefCell<Vec<i16>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // ---------------------------------------------------------------------------
@@ -885,28 +779,62 @@ thread_local! {
 // ---------------------------------------------------------------------------
 
 impl PackInner {
-    fn fill(&self, t: &TileInfo, ci: usize) -> Result<Samples> {
+    /// Decode chunk `ci`, publish it and return the samples at `offs`
+    /// (offsets in a chunk-edge-stride buffer).
+    #[cold]
+    #[inline(never)]
+    fn fill<const K: usize>(&self, t: &TileInfo, ci: usize, offs: [usize; K]) -> Result<[i16; K]> {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let c = self.chunk_size();
-        let (_, _, _, ch) = self.chunk_rect(t, ci);
-        let mut s = Samples::new(c * ch);
-        self.decode_chunk_strided(t, ci, s.as_mut_slice())?;
+        let len = t.chunk_len();
+        CHUNK.with(|tmp| {
+            let tmp = &mut *tmp.borrow_mut();
+            tmp.clear();
+            tmp.resize(len, 0);
+            let (_, _, _, ch) = self.chunk_rect(t, ci);
+            let c = self.chunk_size();
+            self.decode_chunk_strided(t, ci, &mut tmp[..c * ch])?;
+            let vals = offs.map(|o| tmp[o]);
 
-        let mut st = self.cache.lock();
-        if let Some(existing) = t.slots[ci].load_full() {
-            return Ok(existing);
-        }
-        t.refbits[ci].store(1, Ordering::Relaxed);
-        t.slots[ci].store(Some(s.clone()));
-        st.used += s.bytes();
-        self.cached.fetch_add(s.bytes() as u64, Ordering::Relaxed);
-        st.queue.push_back(Entry {
-            pack: self,
-            tile: t.dir_idx,
-            chunk: ci as u32,
-        });
-        self.cache.evict_locked(&mut st);
-        Ok(s)
+            if t.slots[ci].is_present() {
+                return Ok(vals);
+            }
+            // Recycle a free buffer if there is one; otherwise allocate one
+            // without holding the lock (no free buffers is the common case
+            // while a cache fills, when many threads may be decoding).
+            let recycled = if self.cache.free_hint.load(Ordering::Relaxed) > 0 {
+                let mut st = self.cache.lock();
+                let b = st.pool.pop(len);
+                self.cache.note_free(&st);
+                b
+            } else {
+                None
+            };
+            let fresh = recycled.is_none();
+            let buf = recycled.unwrap_or_else(|| Pool::alloc(len));
+            // SAFETY: `buf` holds `len` samples and is not published
+            // anywhere; a recycled one comes from this cache's pool.
+            unsafe { slots::write(buf, tmp) };
+            let mut st = self.cache.lock();
+            if fresh {
+                st.pool.adopt(buf, len);
+            }
+            if t.slots[ci].is_present() {
+                // Another thread published it meanwhile.
+                st.pool.give(buf, len);
+                self.cache.note_free(&st);
+                return Ok(vals);
+            }
+            t.slots[ci].publish(buf);
+            st.used += len * 2;
+            self.cached.fetch_add((len * 2) as u64, Ordering::Relaxed);
+            st.queue.push_back(Entry {
+                pack: self,
+                tile: t.dir_idx,
+                chunk: ci as u32,
+            });
+            self.cache.evict_locked(&mut st);
+            Ok(vals)
+        })
     }
 
     /// Drop every decoded chunk of this pack.
@@ -914,17 +842,24 @@ impl PackInner {
         let mut st = self.cache.lock();
         let me: *const PackInner = self;
         let mut freed = 0;
+        let mut returned = Vec::new();
         st.queue.retain(|e| {
             if e.pack != me {
                 return true;
             }
             if let Some(Ok(info)) = self.tiles[e.tile as usize].get() {
-                if let Some(s) = info.slots[e.chunk as usize].swap(None) {
-                    freed += s.bytes();
+                if let Some(buf) = info.slots[e.chunk as usize].retire() {
+                    let len = info.chunk_len();
+                    returned.push((buf, len));
+                    freed += len * 2;
                 }
             }
             false
         });
+        for (buf, len) in returned {
+            st.pool.give(buf, len);
+        }
+        self.cache.note_free(&st);
         st.used -= freed;
         self.cached.fetch_sub(freed as u64, Ordering::Relaxed);
     }
@@ -949,7 +884,7 @@ impl PackInner {
                     .filter(|&w| w > 0 && w <= n)
                     .unwrap_or(n);
                 let (ncx, ncy) = (w.div_ceil(c), n.div_ceil(c));
-                Some((ncx * c * n * 2 + ncx * ncy * Samples::HEADER_BYTES) as u64)
+                Some((ncx * ncy * c * c * 2) as u64)
             })
             .sum()
     }
@@ -965,27 +900,35 @@ impl Drop for PackInner {
 impl TileInfo {
     #[inline]
     fn present(&self, ci: usize) -> bool {
-        self.slots[ci].load().is_some()
+        self.slots[ci].is_present()
+    }
+
+    /// Samples in a decoded chunk: one chunk edge squared.
+    #[inline]
+    fn chunk_len(&self) -> usize {
+        1 << (2 * self.log2)
     }
 
     #[inline(always)]
     fn read<const K: usize>(&self, ci: usize, at: [(usize, usize); K]) -> Result<[i16; K]> {
         let log2 = self.log2;
-        {
-            let guard = self.slots[ci].load();
-            if let Some(s) = guard.as_ref() {
-                let r = &self.refbits[ci];
-                if r.load(Ordering::Relaxed) == 0 {
-                    r.store(1, Ordering::Relaxed);
-                }
-                self.pack().count_hit();
-                // SAFETY: ry < chunk rows and rx < C, so the offset is in the buffer.
-                return Ok(at.map(|(ry, rx)| unsafe { s.get((ry << log2) | rx) }));
+        let offs = at.map(|(ry, rx)| (ry << log2) | rx);
+        debug_assert!(offs.iter().all(|&o| o < self.chunk_len()));
+        let slot = &self.slots[ci];
+        if slot.is_present() {
+            // Count before reading: the counter's locked add waits for every
+            // earlier load, so after the sample loads it would stall each
+            // query on its cache misses. (A chunk evicted between here and
+            // the read is counted as both a hit and a miss.)
+            self.pack().count_hit();
+            // SAFETY: ry and rx are below the chunk edge, so every offset is
+            // below `chunk_len()`, the length of this tile's chunk buffers;
+            // the pool belongs to the pack's cache, which outlives `self`.
+            if let Some(v) = unsafe { slot.read(offs) } {
+                return Ok(v);
             }
         }
-        let s = self.pack().fill(self, ci)?;
-        // SAFETY: as above.
-        Ok(at.map(|(ry, rx)| unsafe { s.get((ry << log2) | rx) }))
+        self.pack().fill(self, ci, offs)
     }
 }
 
@@ -1088,10 +1031,8 @@ pub(crate) struct ChunkRef<'a> {
 
 impl TileInfo {
     /// Bytes a decoded chunk of this tile takes in the cache.
-    pub(crate) fn chunk_bytes(&self, ci: usize) -> usize {
-        let c = 1usize << self.log2;
-        let rows = c.min(usize::from(self.th.samples) - (ci / self.ncx) * c);
-        c * rows * 2 + Samples::HEADER_BYTES
+    pub(crate) fn chunk_bytes(&self, _ci: usize) -> usize {
+        self.chunk_len() * 2
     }
 
     /// Number of chunks of the tile.
@@ -1165,7 +1106,7 @@ pub(crate) fn decode_parallel(chunks: &[ChunkRef<'_>]) -> Vec<usize> {
     let run = |i: usize| -> bool {
         let ChunkRef { tile, chunk } = chunks[i];
         let ci = chunk as usize;
-        tile.present(ci) || tile.pack().fill(tile, ci).is_ok()
+        tile.present(ci) || tile.pack().fill(tile, ci, []).is_ok()
     };
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())

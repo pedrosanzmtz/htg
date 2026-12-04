@@ -16,6 +16,15 @@ Releases before 0.5.0 are listed on the
 - Python tests (`htg-python/tests`), run in CI on Python 3.12 and 3.14.
 
 ### Changed
+- **Lock-free chunk slots** (#100). Decoded pack chunks are read through a
+  seqlock (a generation checked before and after reading) instead of
+  `arc-swap` with reference-counted buffers; buffers come from a pool owned
+  by the chunk cache and are recycled on eviction. Alps, warm: random
+  lookups 181 → 150 ns, nearby interpolated 49 → 39 ns, 4 threads 60 → 52 ns,
+  over-budget queries 6.7 → 6.1 µs. Random interpolated queries over a whole
+  region are about 10% slower (241 → 269 ns). Evicted buffers are kept for
+  reuse until the cache is dropped, so lowering the budget at run time does
+  not return memory. The slot code is tested under Miri in CI.
 - Python single-point calls (`get_elevation`, `get_elevation_interpolated`)
   no longer release the GIL: a warm lookup is far shorter than releasing
   and re-acquiring it. 10–33% faster per call; the first query of a tile

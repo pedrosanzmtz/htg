@@ -77,6 +77,20 @@ jobs:
       - name: Run tests
         run: pytest htg-python/tests -v
 
+  miri:
+    name: Miri (chunk slots)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - name: Lock-free chunk slots under Miri, several schedules
+        run: cargo miri test -p htg --lib pack::slots
+        env:
+          MIRIFLAGS: -Zmiri-many-seeds=0..8
+
   build:
     name: Build
     runs-on: ubuntu-latest
