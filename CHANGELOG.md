@@ -6,6 +6,8 @@ Releases before 0.5.0 are listed on the
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-04
+
 ### Added
 - **Python: NumPy batch API** (#101). `get_elevations_batch_np(lats, lons)`
   and `get_elevations_batch_interpolated_np(lats, lons)` take arrays (or
@@ -22,7 +24,7 @@ Releases before 0.5.0 are listed on the
   by the chunk cache and are recycled on eviction. Alps, warm: random
   lookups 181 → 150 ns, nearby interpolated 49 → 39 ns, 4 threads 60 → 52 ns,
   over-budget queries 6.7 → 6.1 µs. Random interpolated queries over a whole
-  region are about 10% slower (241 → 269 ns). Evicted buffers are kept for
+  region are about 12% slower (241 → 269 ns). Evicted buffers are kept for
   reuse until the cache is dropped, so lowering the budget at run time does
   not return memory. The slot code is tested under Miri in CI.
 - Python single-point calls (`get_elevation`, `get_elevation_interpolated`)
@@ -138,6 +140,7 @@ Releases before 0.5.0 are listed on the
   a smaller rANS codec (about 7%) and a shared budget across packs are
   planned in #83.
 
-[Unreleased]: https://github.com/pedrosanzmtz/htg/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/pedrosanzmtz/htg/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/pedrosanzmtz/htg/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/pedrosanzmtz/htg/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/pedrosanzmtz/htg/compare/v0.4.0...v0.5.0
