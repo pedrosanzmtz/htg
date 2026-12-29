@@ -70,6 +70,43 @@ faster because a #98 regression is fixed: the parallel-decode check made a
 full extra lookup per point even when nothing needed decoding (Rust, warm:
 batch 241 ns against 182 ns for a loop of single calls; now equal).
 
+## srtm.py, 0.4.0 and 0.7.0 on an Apple M1
+
+The published packages reading the same 25 Alps SRTM1 tiles (N43–47,
+E006–010) on a MacBook with an M1 and 8 GB, macOS 27.2, Python 3.12, page
+cache warm. Median of 5 interleaved rounds, 2026-12-28. macOS photo analysis
+was running in the background. Program:
+[`benchmarks/library-compare`](benchmarks/library-compare); raw runs:
+[`results-m1.csv`](benchmarks/library-compare/results-m1.csv).
+
+"Nearby" is 200,000 random points in a 0.02° square (about 2 km); "region" is
+random points over all 25 tiles.
+
+| Per lookup, warm, nearest | srtm.py 0.3.7 | 0.4.0 `.hgt` | 0.7.0 `.hgt` | 0.7.0 pack |
+|---|---|---|---|---|
+| Python, one at a time, nearby | 1,081 ns | 136 ns | 57 ns | **51 ns** |
+| Python, one at a time, region | 1,217 ns | 242 ns | **170 ns** | 191 ns |
+| Python, list batch, nearby | – | **22 ns** | 25 ns | 31 ns |
+| Python, list batch, region | – | **59 ns** | 66 ns | 67 ns |
+| Python, NumPy batch, nearby | – | – | **8 ns** | 14 ns |
+| Python, NumPy batch, region | – | – | **47 ns** | **47 ns** |
+| Rust, region, 1 thread | – | 178 ns | 52 ns | **48 ns** |
+| Rust, region, 4 threads | – | 91.5 ns | 20.4 ns | **12.7 ns** |
+| Rust, first 2,000 queries, average | – | 1.16 µs | **1.10 µs** | 5.39 µs |
+
+| Python process after touching all 25 tiles | srtm.py | 0.4.0 `.hgt` | 0.7.0 `.hgt` | 0.7.0 pack |
+|---|---|---|---|---|
+| Peak memory footprint | 731 MB | **70 MB** | **70 MB** | 304 MB |
+| Peak RSS (counts mapped file pages) | 743 MB | 724 MB | 724 MB | 386 MB |
+
+- srtm.py has no batch call, so comparing it with the NumPy rows compares a
+  Python loop with one call.
+- On 200,000 random points, 0.7.0 with `rounding="floor"` (what srtm.py does)
+  gave the same elevation as srtm.py every time, from `.hgt` and from the pack.
+- The list batch is about 12% slower than in 0.4.0 on `.hgt`.
+- Mapped `.hgt` pages count towards RSS, but the OS can drop them at any time;
+  the footprint leaves them out. Decoded pack chunks are ordinary memory.
+
 ## v0.6.0: Faster Pack Reads
 
 The published crates, 0.5.0 against 0.6.0, running the same program
