@@ -1,0 +1,260 @@
+py,srtm.py hgt,first_query_ms,463.90
+py,srtm.py hgt,first_touch_25_tiles_ms,178.89
+py,srtm.py hgt,region_single_ns,1213
+py,srtm.py hgt,local_single_ns,1076
+mem,v07 srtm.py hgt,rss_mb,743
+mem,v07 srtm.py hgt,footprint_mb,731
+py,htg0.4.0 hgt,first_query_ms,29.17
+py,htg0.4.0 hgt,first_touch_25_tiles_ms,0.61
+py,htg0.4.0 hgt,region_single_ns,244
+py,htg0.4.0 hgt,region_listbatch_ns,54
+py,htg0.4.0 hgt,local_single_ns,136
+py,htg0.4.0 hgt,local_listbatch_ns,22
+mem,v04 htg hgt,rss_mb,724
+mem,v04 htg hgt,footprint_mb,70
+py,htg0.7.0 hgt,first_query_ms,31.76
+py,htg0.7.0 hgt,first_touch_25_tiles_ms,0.57
+py,htg0.7.0 hgt,region_single_ns,170
+py,htg0.7.0 hgt,region_listbatch_ns,65
+py,htg0.7.0 hgt,region_npbatch_ns,49
+py,htg0.7.0 hgt,local_single_ns,56
+py,htg0.7.0 hgt,local_listbatch_ns,24
+py,htg0.7.0 hgt,local_npbatch_ns,8
+mem,v07 htg hgt,rss_mb,724
+mem,v07 htg hgt,footprint_mb,69
+py,htg0.7.0 pack,first_query_ms,27.56
+py,htg0.7.0 pack,first_touch_25_tiles_ms,0.60
+py,htg0.7.0 pack,region_single_ns,191
+py,htg0.7.0 pack,region_listbatch_ns,65
+py,htg0.7.0 pack,region_npbatch_ns,48
+py,htg0.7.0 pack,local_single_ns,50
+py,htg0.7.0 pack,local_listbatch_ns,31
+py,htg0.7.0 pack,local_npbatch_ns,14
+mem,v07 htg pack,rss_mb,386
+mem,v07 htg pack,footprint_mb,304
+rust,0.4.0 hgt,warm_nearest_ns,179,832101142
+rust,0.4.0 hgt,warm_interp_ns,202,832101766
+rust,0.4.0 hgt,warm_local_interp_ns,77,1614630121
+rust,0.7.0 hgt,warm_nearest_ns,54,832101142
+rust,0.7.0 hgt,warm_interp_ns,75,832101766
+rust,0.7.0 hgt,warm_local_interp_ns,19,1614630121
+rust,0.7.0 pack,warm_nearest_ns,53,832101142
+rust,0.7.0 pack,warm_interp_ns,69,832101766
+rust,0.7.0 pack,warm_local_interp_ns,15,1614630121
+rust,0.4.0 hgt,warm4_nearest_ns,91.5,832101142
+rust,0.7.0 hgt,warm4_nearest_ns,20.4,832101142
+rust,0.7.0 pack,warm4_nearest_ns,12.6,832101142
+rust,0.4.0 hgt,first2000_us,1.14,1627848
+rust,0.4.0 hgt,next20000_us,0.66,18312315
+rust,0.7.0 hgt,first2000_us,1.10,1627848
+rust,0.7.0 hgt,next20000_us,0.60,18312315
+rust,0.7.0 pack,first2000_us,5.40,1627848
+rust,0.7.0 pack,next20000_us,4.73,18312315
+py,srtm.py hgt,first_query_ms,61.04
+py,srtm.py hgt,first_touch_25_tiles_ms,93.81
+py,srtm.py hgt,region_single_ns,1234
+py,srtm.py hgt,local_single_ns,1075
+mem,v07 srtm.py hgt,rss_mb,743
+mem,v07 srtm.py hgt,footprint_mb,731
+py,htg0.4.0 hgt,first_query_ms,28.08
+py,htg0.4.0 hgt,first_touch_25_tiles_ms,0.74
+py,htg0.4.0 hgt,region_single_ns,241
+py,htg0.4.0 hgt,region_listbatch_ns,57
+py,htg0.4.0 hgt,local_single_ns,139
+py,htg0.4.0 hgt,local_listbatch_ns,23
+mem,v04 htg hgt,rss_mb,724
+mem,v04 htg hgt,footprint_mb,70
+py,htg0.7.0 hgt,first_query_ms,28.13
+py,htg0.7.0 hgt,first_touch_25_tiles_ms,0.58
+py,htg0.7.0 hgt,region_single_ns,172
+py,htg0.7.0 hgt,region_listbatch_ns,65
+py,htg0.7.0 hgt,region_npbatch_ns,49
+py,htg0.7.0 hgt,local_single_ns,57
+py,htg0.7.0 hgt,local_listbatch_ns,25
+py,htg0.7.0 hgt,local_npbatch_ns,8
+mem,v07 htg hgt,rss_mb,724
+mem,v07 htg hgt,footprint_mb,70
+py,htg0.7.0 pack,first_query_ms,28.18
+py,htg0.7.0 pack,first_touch_25_tiles_ms,0.61
+py,htg0.7.0 pack,region_single_ns,191
+py,htg0.7.0 pack,region_listbatch_ns,71
+py,htg0.7.0 pack,region_npbatch_ns,47
+py,htg0.7.0 pack,local_single_ns,50
+py,htg0.7.0 pack,local_listbatch_ns,31
+py,htg0.7.0 pack,local_npbatch_ns,14
+mem,v07 htg pack,rss_mb,386
+mem,v07 htg pack,footprint_mb,304
+rust,0.4.0 hgt,warm_nearest_ns,178,832101142
+rust,0.4.0 hgt,warm_interp_ns,200,832101766
+rust,0.4.0 hgt,warm_local_interp_ns,77,1614630121
+rust,0.7.0 hgt,warm_nearest_ns,51,832101142
+rust,0.7.0 hgt,warm_interp_ns,74,832101766
+rust,0.7.0 hgt,warm_local_interp_ns,20,1614630121
+rust,0.7.0 pack,warm_nearest_ns,48,832101142
+rust,0.7.0 pack,warm_interp_ns,66,832101766
+rust,0.7.0 pack,warm_local_interp_ns,15,1614630121
+rust,0.4.0 hgt,warm4_nearest_ns,91.7,832101142
+rust,0.7.0 hgt,warm4_nearest_ns,21.5,832101142
+rust,0.7.0 pack,warm4_nearest_ns,12.3,832101142
+rust,0.4.0 hgt,first2000_us,1.14,1627848
+rust,0.4.0 hgt,next20000_us,0.69,18312315
+rust,0.7.0 hgt,first2000_us,1.08,1627848
+rust,0.7.0 hgt,next20000_us,0.57,18312315
+rust,0.7.0 pack,first2000_us,5.34,1627848
+rust,0.7.0 pack,next20000_us,4.41,18312315
+py,srtm.py hgt,first_query_ms,63.04
+py,srtm.py hgt,first_touch_25_tiles_ms,86.34
+py,srtm.py hgt,region_single_ns,1213
+py,srtm.py hgt,local_single_ns,1085
+mem,v07 srtm.py hgt,rss_mb,743
+mem,v07 srtm.py hgt,footprint_mb,731
+py,htg0.4.0 hgt,first_query_ms,27.42
+py,htg0.4.0 hgt,first_touch_25_tiles_ms,0.56
+py,htg0.4.0 hgt,region_single_ns,239
+py,htg0.4.0 hgt,region_listbatch_ns,60
+py,htg0.4.0 hgt,local_single_ns,136
+py,htg0.4.0 hgt,local_listbatch_ns,22
+mem,v04 htg hgt,rss_mb,724
+mem,v04 htg hgt,footprint_mb,69
+py,htg0.7.0 hgt,first_query_ms,27.89
+py,htg0.7.0 hgt,first_touch_25_tiles_ms,0.54
+py,htg0.7.0 hgt,region_single_ns,169
+py,htg0.7.0 hgt,region_listbatch_ns,66
+py,htg0.7.0 hgt,region_npbatch_ns,47
+py,htg0.7.0 hgt,local_single_ns,58
+py,htg0.7.0 hgt,local_listbatch_ns,26
+py,htg0.7.0 hgt,local_npbatch_ns,8
+mem,v07 htg hgt,rss_mb,724
+mem,v07 htg hgt,footprint_mb,70
+py,htg0.7.0 pack,first_query_ms,27.90
+py,htg0.7.0 pack,first_touch_25_tiles_ms,0.60
+py,htg0.7.0 pack,region_single_ns,191
+py,htg0.7.0 pack,region_listbatch_ns,66
+py,htg0.7.0 pack,region_npbatch_ns,48
+py,htg0.7.0 pack,local_single_ns,51
+py,htg0.7.0 pack,local_listbatch_ns,32
+py,htg0.7.0 pack,local_npbatch_ns,14
+mem,v07 htg pack,rss_mb,386
+mem,v07 htg pack,footprint_mb,304
+rust,0.4.0 hgt,warm_nearest_ns,178,832101142
+rust,0.4.0 hgt,warm_interp_ns,200,832101766
+rust,0.4.0 hgt,warm_local_interp_ns,77,1614630121
+rust,0.7.0 hgt,warm_nearest_ns,52,832101142
+rust,0.7.0 hgt,warm_interp_ns,76,832101766
+rust,0.7.0 hgt,warm_local_interp_ns,20,1614630121
+rust,0.7.0 pack,warm_nearest_ns,47,832101142
+rust,0.7.0 pack,warm_interp_ns,64,832101766
+rust,0.7.0 pack,warm_local_interp_ns,15,1614630121
+rust,0.4.0 hgt,warm4_nearest_ns,91.1,832101142
+rust,0.7.0 hgt,warm4_nearest_ns,19.4,832101142
+rust,0.7.0 pack,warm4_nearest_ns,13.8,832101142
+rust,0.4.0 hgt,first2000_us,1.16,1627848
+rust,0.4.0 hgt,next20000_us,0.67,18312315
+rust,0.7.0 hgt,first2000_us,1.19,1627848
+rust,0.7.0 hgt,next20000_us,0.57,18312315
+rust,0.7.0 pack,first2000_us,5.35,1627848
+rust,0.7.0 pack,next20000_us,4.39,18312315
+py,srtm.py hgt,first_query_ms,62.86
+py,srtm.py hgt,first_touch_25_tiles_ms,89.09
+py,srtm.py hgt,region_single_ns,1221
+py,srtm.py hgt,local_single_ns,1081
+mem,v07 srtm.py hgt,rss_mb,743
+mem,v07 srtm.py hgt,footprint_mb,731
+py,htg0.4.0 hgt,first_query_ms,27.33
+py,htg0.4.0 hgt,first_touch_25_tiles_ms,0.57
+py,htg0.4.0 hgt,region_single_ns,242
+py,htg0.4.0 hgt,region_listbatch_ns,59
+py,htg0.4.0 hgt,local_single_ns,137
+py,htg0.4.0 hgt,local_listbatch_ns,22
+mem,v04 htg hgt,rss_mb,724
+mem,v04 htg hgt,footprint_mb,70
+py,htg0.7.0 hgt,first_query_ms,26.97
+py,htg0.7.0 hgt,first_touch_25_tiles_ms,0.58
+py,htg0.7.0 hgt,region_single_ns,173
+py,htg0.7.0 hgt,region_listbatch_ns,66
+py,htg0.7.0 hgt,region_npbatch_ns,47
+py,htg0.7.0 hgt,local_single_ns,58
+py,htg0.7.0 hgt,local_listbatch_ns,24
+py,htg0.7.0 hgt,local_npbatch_ns,8
+mem,v07 htg hgt,rss_mb,724
+mem,v07 htg hgt,footprint_mb,69
+py,htg0.7.0 pack,first_query_ms,26.45
+py,htg0.7.0 pack,first_touch_25_tiles_ms,0.61
+py,htg0.7.0 pack,region_single_ns,184
+py,htg0.7.0 pack,region_listbatch_ns,67
+py,htg0.7.0 pack,region_npbatch_ns,46
+py,htg0.7.0 pack,local_single_ns,51
+py,htg0.7.0 pack,local_listbatch_ns,31
+py,htg0.7.0 pack,local_npbatch_ns,14
+mem,v07 htg pack,rss_mb,386
+mem,v07 htg pack,footprint_mb,304
+rust,0.4.0 hgt,warm_nearest_ns,179,832101142
+rust,0.4.0 hgt,warm_interp_ns,201,832101766
+rust,0.4.0 hgt,warm_local_interp_ns,77,1614630121
+rust,0.7.0 hgt,warm_nearest_ns,51,832101142
+rust,0.7.0 hgt,warm_interp_ns,76,832101766
+rust,0.7.0 hgt,warm_local_interp_ns,19,1614630121
+rust,0.7.0 pack,warm_nearest_ns,49,832101142
+rust,0.7.0 pack,warm_interp_ns,64,832101766
+rust,0.7.0 pack,warm_local_interp_ns,15,1614630121
+rust,0.4.0 hgt,warm4_nearest_ns,92.7,832101142
+rust,0.7.0 hgt,warm4_nearest_ns,21.6,832101142
+rust,0.7.0 pack,warm4_nearest_ns,13.0,832101142
+rust,0.4.0 hgt,first2000_us,1.17,1627848
+rust,0.4.0 hgt,next20000_us,0.69,18312315
+rust,0.7.0 hgt,first2000_us,1.14,1627848
+rust,0.7.0 hgt,next20000_us,0.58,18312315
+rust,0.7.0 pack,first2000_us,5.39,1627848
+rust,0.7.0 pack,next20000_us,4.42,18312315
+py,srtm.py hgt,first_query_ms,60.56
+py,srtm.py hgt,first_touch_25_tiles_ms,92.82
+py,srtm.py hgt,region_single_ns,1217
+py,srtm.py hgt,local_single_ns,1089
+mem,v07 srtm.py hgt,rss_mb,743
+mem,v07 srtm.py hgt,footprint_mb,731
+py,htg0.4.0 hgt,first_query_ms,28.56
+py,htg0.4.0 hgt,first_touch_25_tiles_ms,0.56
+py,htg0.4.0 hgt,region_single_ns,243
+py,htg0.4.0 hgt,region_listbatch_ns,61
+py,htg0.4.0 hgt,local_single_ns,136
+py,htg0.4.0 hgt,local_listbatch_ns,22
+mem,v04 htg hgt,rss_mb,724
+mem,v04 htg hgt,footprint_mb,70
+py,htg0.7.0 hgt,first_query_ms,27.78
+py,htg0.7.0 hgt,first_touch_25_tiles_ms,0.58
+py,htg0.7.0 hgt,region_single_ns,170
+py,htg0.7.0 hgt,region_listbatch_ns,67
+py,htg0.7.0 hgt,region_npbatch_ns,47
+py,htg0.7.0 hgt,local_single_ns,57
+py,htg0.7.0 hgt,local_listbatch_ns,25
+py,htg0.7.0 hgt,local_npbatch_ns,8
+mem,v07 htg hgt,rss_mb,724
+mem,v07 htg hgt,footprint_mb,70
+py,htg0.7.0 pack,first_query_ms,27.65
+py,htg0.7.0 pack,first_touch_25_tiles_ms,0.63
+py,htg0.7.0 pack,region_single_ns,184
+py,htg0.7.0 pack,region_listbatch_ns,68
+py,htg0.7.0 pack,region_npbatch_ns,47
+py,htg0.7.0 pack,local_single_ns,51
+py,htg0.7.0 pack,local_listbatch_ns,31
+py,htg0.7.0 pack,local_npbatch_ns,14
+mem,v07 htg pack,rss_mb,386
+mem,v07 htg pack,footprint_mb,304
+rust,0.4.0 hgt,warm_nearest_ns,178,832101142
+rust,0.4.0 hgt,warm_interp_ns,201,832101766
+rust,0.4.0 hgt,warm_local_interp_ns,77,1614630121
+rust,0.7.0 hgt,warm_nearest_ns,52,832101142
+rust,0.7.0 hgt,warm_interp_ns,74,832101766
+rust,0.7.0 hgt,warm_local_interp_ns,20,1614630121
+rust,0.7.0 pack,warm_nearest_ns,46,832101142
+rust,0.7.0 pack,warm_interp_ns,66,832101766
+rust,0.7.0 pack,warm_local_interp_ns,15,1614630121
+rust,0.4.0 hgt,warm4_nearest_ns,91.2,832101142
+rust,0.7.0 hgt,warm4_nearest_ns,19.8,832101142
+rust,0.7.0 pack,warm4_nearest_ns,12.7,832101142
+rust,0.4.0 hgt,first2000_us,1.17,1627848
+rust,0.4.0 hgt,next20000_us,0.70,18312315
+rust,0.7.0 hgt,first2000_us,1.10,1627848
+rust,0.7.0 hgt,next20000_us,0.58,18312315
+rust,0.7.0 pack,first2000_us,5.42,1627848
+rust,0.7.0 pack,next20000_us,4.45,18312315
