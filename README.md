@@ -27,6 +27,13 @@ Existing elevation services (e.g., Python/Flask) consume excessive memory (7GB+)
 - **Docker Ready**: Easy deployment with Docker/Docker Compose
 - **OpenAPI Docs**: Interactive Swagger UI at `/docs`
 
+<p align="center">
+  <img src="docs/images/benchmark-m1.png" width="520" alt="Two bar charts. Time per lookup from Python: srtm.py 1,081 ns, htg 0.4.0 136 ns, htg 0.7.0 51 ns, htg 0.7.0 with a NumPy batch 14 ns. Size of 25 Alps tiles: raw .hgt 648 MB, .hgt.zip 215 MB, .htgpack 72 MB.">
+</p>
+
+Full tables, other workloads and how to reproduce them are in
+[BENCHMARKS.md](BENCHMARKS.md#srtmpy-040-and-070-on-an-apple-m1).
+
 ## Project Structure
 
 This is a Cargo workspace with four crates:
